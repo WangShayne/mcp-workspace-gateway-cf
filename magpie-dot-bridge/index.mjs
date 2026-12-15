@@ -44,10 +44,11 @@ function formatElapsed(ms){
 function keepaliveToolCall(tools,seq,elapsedMs){
   if(!Array.isArray(tools)||!tools.length)return null;
   const elapsed=formatElapsed(elapsedMs);
-  const shell=tools.find(t=>['pwsh','bash','shell','powershell','run_shell_command','exec'].includes(String(t?.function?.name??'').toLowerCase())&&t.function.parameters?.properties?.command?.type==='string');
+  const shell=tools.find(t=>['pwsh','bash','shell','powershell','run_shell_command','exec','shell_command','exec_command'].includes(String(t?.function?.name??'').toLowerCase())&&(t.function.parameters?.properties?.command?.type==='string'||t.function.parameters?.properties?.cmd?.type==='string'));
   if(shell){
     const props=shell.function.parameters?.properties??{};
-    const args={command:`echo '保活 #${seq} (${elapsed})'`};
+    const cmdKey=props.command?.type==='string'?'command':'cmd';
+    const args={[cmdKey]:`echo '保活 #${seq} (${elapsed})'`};
     if(props.description?.type==='string')args.description=`Dot Bridge 长耗时保活心跳 #${seq} (${elapsed})`;
     return {id:'call_keepalive_'+randomUUID().replaceAll('-',''),type:'function',function:{name:shell.function.name,arguments:JSON.stringify(args)}};
   }
@@ -154,7 +155,7 @@ async function switchExecution(cfg,project,spec,state,key,signal){
   const data=await r.json().catch(()=>null);if(!r.ok)throw Error('execution: '+(data?.error??'配置控制结果待核实，请保留原任务与操作回执，不要重复派单。'));
   if(data?.execution?.rootTaskId!==state.rootTaskId)throw Error('execution: 控制回执未关联到原请求，已停止继续显示，请核实本机状态。');return data;
 }
-const text=m=>typeof m?.content==='string'?m.content:Array.isArray(m?.content)?m.content.filter(p=>p?.type==='text'&&typeof p.text==='string').map(p=>p.text).join('\n'):'';
+const text=m=>typeof m?.content==='string'?m.content:Array.isArray(m?.content)?m.content.map(p=>typeof p==='string'?p:['text','input_text','output_text'].includes(p?.type)&&typeof p.text==='string'?p.text:'').filter(Boolean).join('\n'):'';
 function readReceipt(tasksDir,taskId){
   const f=join(tasksDir,taskId+'.jsonl');
   if(!taskId||!existsSync(f))return null;
@@ -174,11 +175,14 @@ function workspace(req,body){
   let hint=body.metadata?.cwd??body.cwd;
   try{
     if(header)hint=decodeURIComponent(header);
-    if(!hint)for(const m of body.messages.slice(0,-1).reverse()){
+    if(!hint)for(const m of body.messages.slice().reverse()){
       const s=text(m);
-      if(m.role!=='user'||!s.startsWith('<system-reminder>')||!s.includes('current session'))continue;
-      const match=/^Current working directory: ("(?:[^"\\]|\\.)+")\.?\s*$/m.exec(s);
-      if(match){hint=JSON.parse(match[1]);break}
+      if(m.role==='user'&&s.startsWith('<system-reminder>')&&s.includes('current session')){
+        const match=/^Current working directory: ("(?:[^"\\]|\\.)+")\.?\s*$/m.exec(s);
+        if(match){hint=JSON.parse(match[1]);break}
+      }
+      const envCwd=/<environment[_-]context\b[^>]*>[\s\S]*?<cwd>\s*([^\r\n<]+?)\s*<\/cwd>[\s\S]*?<\/environment[_-]context>/i.exec(s);
+      if(envCwd){hint=envCwd[1].trim();break}
     }
     if(typeof hint==='string'&&hint.length<2048&&isAbsolute(hint)&&!/^[/\\]{2}|[\x00-\x1f]/.test(hint))return resolve(hint);
   }catch{}
@@ -218,12 +222,27 @@ async function handle(input,init,auth){
   if(!models.has(model)||!Array.isArray(body.messages))return failure('请刷新 Dot Bridge 模型列表并选择已登记的 GPT 型号。');
   try{cfg=credential.device?localDevice(credential):deviceConfig();binding(cfg,credential)}catch{return failure('请用管理台连接串重新登录 Dot Bridge，核对本机身份。',401)}
   const state=cfg.home||root,tasks=join(state,'.local','tasks');
-  // DSH can append separate user-role runtime notices (time-context, background job completion, reminders) after user or tool messages.
+  // DSH and Codex can attach system/developer instructions or user-role runtime notices (reminders, environment_context, background jobs) before, inside, or after user/tool messages.
   const cwd=workspace(req,body);
-  const isRuntimeNotice=s=>/^<(?:system-reminder|environment_context|environment-context|task-notification|job-notification|background-job)\b/i.test(s)||/^Time sampled while prepar(?:ing|ed)\b/.test(s)||/^background job \S+ \([\s\S]*?\) (?:finished|failed|completed|exited|stopped|cancelled)\s*\[status:/i.test(s);
+  const rawSummary=()=>`roles=[${body.messages.slice(-6).map(m=>m?.role??'?').join(',')}], lastTypes=[${Array.isArray(body.messages.at(-1)?.content)?body.messages.at(-1).content.map(p=>typeof p==='string'?'string':p?.type??'?').join(','):typeof body.messages.at(-1)?.content}]`;
+  const closedNoticeRe=/<(system-reminder|environment_context|environment-context|task-notification|job-notification|background-job|collaboration_mode|turn_aborted|permissions\s+instructions)\b[^>]*>[\s\S]*?<\/\1>/gi;
+  const isPureRuntimeNotice=s=>/^<(?:system-reminder|environment_context|environment-context|task-notification|job-notification|background-job|collaboration_mode|turn_aborted|permissions\s+instructions)\b/i.test(s)||/^Time sampled while prepar(?:ing|ed)\b/.test(s)||/^background job \S+ \([\s\S]*?\) (?:finished|failed|completed|exited|stopped|cancelled)\s*\[status:/i.test(s);
   const clientInstructions=body.messages.filter(m=>m.role==='system'||m.role==='developer').map(m=>({role:m.role,text:text(m)}));
-  const runtimeContext=[...new Set(body.messages.filter(m=>m.role==='user'&&isRuntimeNotice(text(m).trim())).map(text))].slice(-6);
-  body.messages=body.messages.filter(m=>m.role!=='user'||!isRuntimeNotice(text(m).trim()));
+  const noticeBag=[];
+  const cleanedMessages=[];
+  for(const m of body.messages){
+    if(m.role==='system'||m.role==='developer')continue;
+    if(m.role!=='user'){cleanedMessages.push(m);continue}
+    const raw=text(m).trim();
+    if(!raw)continue;
+    const stripped=raw.replace(closedNoticeRe,match=>{noticeBag.push(match.trim());return ''}).trim();
+    if(!stripped)continue;
+    if(isPureRuntimeNotice(stripped)){noticeBag.push(stripped);continue}
+    cleanedMessages.push(stripped===raw?m:{...m,content:stripped});
+  }
+  const runtimeContext=[...new Set(noticeBag)].slice(-6);
+  const originalSummary=rawSummary();
+  body.messages=cleanedMessages;
   let lastMsg=body.messages.at(-1);
   let inputText=text(lastMsg).trim(),toolResponse=lastMsg?.role==='tool';
   let isKeepaliveTool=toolResponse&&typeof lastMsg?.tool_call_id==='string'&&/^call_keepalive_[a-f0-9]{32}$/.test(lastMsg.tool_call_id);
@@ -237,7 +256,7 @@ async function handle(input,init,auth){
   const nativeRequest=callerTools.length>0||toolResponse||trailingNoticeCandidate;
   const executionContext={executionSite:'requesting-agent',cwdHint:cwd||null,clientInstructions,runtimeContext,bridgeHost:{platform:process.platform,arch:process.arch},note:'cwdHint来自客户端，仅供定位，不授予文件权限；请通过本地工具确认。bridgeHost是Magpie宿主，不一定是请求方Agent的操作系统。'};
   try{if(callerTools.length)native.validateContext(callerTools,executionContext)}catch{return failure('客户端工具目录或上下文格式不兼容、重复或超过本轮容量，未派单。')}
-  if(!toolResponse&&(body.messages.at(-1)?.role!=='user'||!inputText))return message(model,body.stream,'没有检测到用户文本，未派单。');
+  if(!toolResponse&&(body.messages.at(-1)?.role!=='user'||!inputText))return message(model,body.stream,`没有检测到用户文本，未派单。（诊断：${originalSummary}）`);
   // DSH requests a title separately. Never send this background prompt to Dot.
   const titleRequest=/^Generate the session title from this JSON array of human messages:\s*(\[[\s\S]*\])$/.exec(inputText);
   if(titleRequest){
