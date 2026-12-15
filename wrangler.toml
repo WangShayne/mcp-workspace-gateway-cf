@@ -1,0 +1,32 @@
+name = "mcp-workspace-gateway"
+main = "src/worker.js"
+compatibility_date = "2026-04-01"
+compatibility_flags = ["nodejs_compat"]
+
+# 强烈建议在 Cloudflare 绑定自定义域名（国内访问 workers.dev 易断流）：
+# 取消下方注释并替换为你的域名，同时把 [vars] 里的 GATEWAY_ORIGIN 改为相同地址。
+# routes = [
+#   { pattern = "mcp.example.org", custom_domain = true }
+# ]
+
+[vars]
+AUTH_MODE = "owner"
+OWNER_SUBJECT = "owner"
+# 生产环境强烈建议显式锁定为你的自有 HTTPS 域名，例如 "https://mcp.example.org"
+# 留空时会在首次请求时自动记忆访问域名（适合 wrangler dev 或 workers.dev 初次联调）
+GATEWAY_ORIGIN = ""
+STAGED_WRITE_ENABLED = "1"
+STAGED_WRITE_MAX_BYTES = "16384"
+
+[[durable_objects.bindings]]
+name = "GATEWAY"
+class_name = "WorkspaceGatewayDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WorkspaceGatewayDO"]
+
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+fallthrough = true

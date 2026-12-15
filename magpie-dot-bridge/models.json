@@ -1,0 +1,17 @@
+[
+  {"id":"gpt-auto", "name":"GPT Auto", "preference":"auto", "efforts":[]},
+  {"id":"gpt-6.3-astra", "name":"GPT-6.3 Astra", "preference":"gpt-6.3-astra", "efforts":["low","medium","high","xhigh","max","ultra","persistent"]},
+  {"id":"gpt-6.3-astra-ultra", "name":"GPT-6.3 Astra · Ultra", "preference":"gpt-6.3-astra", "fixedEffort":"ultra", "efforts":[]},
+  {"id":"gpt-6.3-astra-persistent", "name":"GPT-6.3 Astra · Persistent (最高档)", "preference":"gpt-6.3-astra", "fixedEffort":"persistent", "efforts":[]},
+  {"id":"gpt-6.2-astra", "name":"GPT-6.2 Astra", "efforts":["low","medium","high","xhigh","max","ultra"]},
+  {"id":"gpt-6.2-astra-ultra", "name":"GPT-6.2 Astra · Ultra", "preference":"gpt-6.2-astra", "fixedEffort":"ultra", "efforts":[]},
+  {"id":"gpt-6.2-sol", "name":"GPT-6.2 Sol", "efforts":["low","medium","high","xhigh","max","ultra"]},
+  {"id":"gpt-6.2-sol-ultra", "name":"GPT-6.2 Sol · Ultra", "preference":"gpt-6.2-sol", "fixedEffort":"ultra", "efforts":[]},
+  {"id":"gpt-6.1-sol", "name":"GPT-6.1 Sol", "efforts":["low","medium","high","xhigh","max","ultra"]},
+  {"id":"gpt-6.1-terra", "name":"GPT-6.1 Terra", "efforts":["low","medium","high","xhigh","max","ultra"]},
+  {"id":"gpt-6-astra", "name":"GPT-6 Astra", "efforts":["low","medium","high","xhigh","max","ultra"]},
+  {"id":"gpt-6-sol", "name":"GPT-6 Sol", "efforts":["low","medium","high","xhigh","max","ultra"]},
+  {"id":"gpt-6-luna", "name":"GPT-6 Luna", "efforts":["low","medium","high","xhigh","max"]},
+  {"id":"gpt-5.6-luna", "name":"GPT-5.6 Luna", "efforts":["low","medium","high","xhigh","max"]},
+  {"id":"gpt-5.5", "name":"GPT-5.5", "efforts":["low","medium","high","xhigh"]}
+]

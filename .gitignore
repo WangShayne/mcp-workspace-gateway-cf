@@ -1,0 +1,10 @@
+node_modules/
+.local/
+.wrangler/
+dist/
+.env*
+.dev.vars*
+*.sqlite*
+*.log
+*.pem
+*.key
