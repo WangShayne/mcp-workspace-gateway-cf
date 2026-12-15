@@ -33,8 +33,9 @@ async function deliver(sub, body, eventId, trace) {
     'webhook-timestamp': String(Math.floor(now.getTime()/1000)), 'X-MCP-Subscription-Id': sub.id,
     'webhook-signature': new Webhook(sub.secret).sign(eventId, now, text) };
   trace.phase='connect';
-  const res = await fetch(url.href, { method: 'POST', headers, body: text, redirect: 'error', signal: AbortSignal.timeout(8000) });
+  const res = await fetch(url.href, { method: 'POST', headers, body: text, redirect: 'manual', signal: AbortSignal.timeout(8000) });
   trace.phase='response';
+  if (res.status >= 300 && res.status < 400) throw Error('redirect');
   let content = '';
   if (res.body) {
     const reader = res.body.getReader();
@@ -70,13 +71,13 @@ export function events(db, keyText,{dotRouting=false,post:send=post,scheduler=nu
     CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, sub TEXT, task TEXT, created INTEGER, due INTEGER, attempts INTEGER DEFAULT 0, UNIQUE(sub,task));`);
   function seal(data,id) {
     const iv = randomBytes(12), c = createCipheriv('aes-256-gcm',key,iv);
-    c.setAAD(Buffer.from(id));
-    return Buffer.concat([iv,c.update(JSON.stringify(data)),c.final(),c.getAuthTag()]).toString('base64');
+    c.setAAD(Buffer.from(id,'utf8'));
+    return Buffer.concat([iv,c.update(Buffer.from(JSON.stringify(data),'utf8')),c.final(),c.getAuthTag()]).toString('base64');
   }
   function open(row) {
     const b = Buffer.from(row.dest,'base64'), c = createDecipheriv('aes-256-gcm',key,b.subarray(0,12));
-    c.setAAD(Buffer.from(row.sub)); c.setAuthTag(b.subarray(-16));
-    return JSON.parse(Buffer.concat([c.update(b.subarray(12,-16)),c.final()]));
+    c.setAAD(Buffer.from(row.sub,'utf8')); c.setAuthTag(b.subarray(-16));
+    return JSON.parse(Buffer.concat([c.update(b.subarray(12,-16)),c.final()]).toString('utf8'));
   }
   if(dotRouting)initUpstreams(db);
   let validating=0;
@@ -118,7 +119,10 @@ export function events(db, keyText,{dotRouting=false,post:send=post,scheduler=nu
         const challenge = randomUUID();
         try {
           const r = await send(sub,{ type:'verification',challenge },randomUUID());
-          if (r.status < 200 || r.status >= 300 || !timingSafeEqual(Buffer.from(challenge),Buffer.from(JSON.parse(r.content).challenge))) throw Error();
+          const echoed = JSON.parse(r.content)?.challenge;
+          if (r.status < 200 || r.status >= 300 || typeof echoed !== 'string') throw Error();
+          const a = Buffer.from(challenge,'utf8'), b = Buffer.from(echoed,'utf8');
+          if (a.length !== b.length || !timingSafeEqual(a,b)) throw Error();
         } catch { const e = Error('Callback verification failed'); e.code = -32015; e.data = { reason:'challenge_failed' }; throw e; }
         const expires=Math.min(until(policy(db).events),params.ttlMs?Date.now()+params.ttlMs:indefinite);
         if(run)probe.subscribe(user.sub,sub,expires,run);
