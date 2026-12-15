@@ -257,12 +257,20 @@ async function handle(input,init,auth){
   const executionContext={executionSite:'requesting-agent',cwdHint:cwd||null,clientInstructions,runtimeContext,bridgeHost:{platform:process.platform,arch:process.arch},note:'cwdHint来自客户端，仅供定位，不授予文件权限；请通过本地工具确认。bridgeHost是Magpie宿主，不一定是请求方Agent的操作系统。'};
   try{if(callerTools.length)native.validateContext(callerTools,executionContext)}catch{return failure('客户端工具目录或上下文格式不兼容、重复或超过本轮容量，未派单。')}
   if(!toolResponse&&(body.messages.at(-1)?.role!=='user'||!inputText))return message(model,body.stream,`没有检测到用户文本，未派单。（诊断：${originalSummary}）`);
-  // DSH requests a title separately. Never send this background prompt to Dot.
+  // DSH and Codex request session titles separately. Never send these background prompts to Dot.
   const titleRequest=/^Generate the session title from this JSON array of human messages:\s*(\[[\s\S]*\])$/.exec(inputText);
   if(titleRequest){
     let title='新对话';
     try{const first=JSON.parse(titleRequest[1]).find(v=>typeof v==='string'&&v.trim()&&!v.startsWith('<system-reminder>'));if(first)title=Array.from(first.replace(/\s+/g,' ').trim()).slice(0,28).join('')}catch{}
     return message(model,body.stream,title);
+  }
+  const codexTitleRequest=inputText.startsWith('You are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title for a task')&&/\nUser prompt:\s*([\s\S]+)$/.exec(inputText);
+  if(codexTitleRequest){
+    const rawPrompt=codexTitleRequest[1].replace(/\s+/g,' ').trim();
+    const title=Array.from(rawPrompt||'新对话').slice(0,32).join('')||'新对话';
+    const description=Array.from(rawPrompt||title).slice(0,96).join('')||title;
+    const wantJson=body.response_format?.type==='json_schema'||body.response_format?.type==='json_object'||inputText.includes('Fill the structured title field');
+    return message(model,body.stream,wantJson?JSON.stringify({title,description}):title);
   }
   const modelEntry=models.get(model),{preference}=modelEntry;
   const effortResult=parseEffort(req,body,modelEntry);
