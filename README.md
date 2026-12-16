@@ -4,7 +4,7 @@
 
 ## v2.0 极简重构亮点（对比原复杂版）
 
-- **1 个密钥打通全部**：只需在 Cloudflare 配 **1 个 `ACCESS_KEY` Secret**（兼容保留原有 `OWNER_LOGIN_HASH`）；同一密钥同时用于 ChatGPT OAuth 授权、Magpie 登录与 `/status` 状态台，不再需要创建多 Dot 入口、手动启用、签发 `dbk_` 插件 Key 或设备注册。
+- **1 个密钥打通全部**：只需在 Cloudflare 配 **1 个 `ACCESS_KEY` Secret**；同一密钥同时用于 ChatGPT OAuth 授权、Magpie 登录、`/status` 状态台与第三方反代 API，不再需要创建多 Dot 入口、手动启用、签发 `dbk_` 插件 Key 或设备注册。
 - **7 个干净 MCP 工具**（原版 27 个）：砍掉实验工具、旧目录补丁、强回执死锁门禁与破甲提示词；**完整保留通过零历史并行双子代理指定模型与推理强度**（`auto` 主线程直答，指定具体型号时由主线程做 MCP 代理并原生拉起匹配 `model` / `reasoning_effort` 的子代理执行）；`call_local_tool` 内置 30 秒直接等待，绝大多数本地操作 **1 轮调用直接拿结果**。
 - **零反向 WebSocket**：本机插件通过纯 HTTPS 长轮询接入 Durable Object，无断连重连、无 55 秒心跳、无 2KB Attachment 限制，空闲自动休眠，**稳定运行在 Cloudflare 免费计划**。
 - **原生适配 Codex / DSH / OpenCode**：自动处理 `developer` 消息、`input_text`、`<environment_context>`、本地秒回后台标题请求，并支持跨模型对话上下文衔接与按 `(会话, 目录)` 严格隔离。
@@ -36,7 +36,15 @@ npm run prepare:secrets
 ```
 
 会在本机生成 `.local/cf-secrets.txt`（已 gitignore），记住其中的 `ACCESS_KEY`。
-> 如果你此前已在 Cloudflare Workers 配置过 `OWNER_LOGIN_HASH`，无需重新配置，直接用之前 `.local/cf-secrets.txt` 里的 `OWNER_LOGIN_CODE` 当作 `ACCESS_KEY` 即可无缝升级！
+
+### Cloudflare 环境变量清单（仅保留以下 4 个，其中只有 1 个必填）
+
+| 名称 | 类型 | 是否必填 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `ACCESS_KEY` | **Secret**（密钥） | **必填** | 唯一主密钥（至少 8 位），用于 OAuth 授权、Magpie 登录、`/status` 及默认反代鉴权 |
+| `GATEWAY_ORIGIN` | 变量（Text） | 可选（推荐） | 你的自定义 HTTPS 域名，例如 `https://mcp.example.org`（留空则自动记忆首次访问域名） |
+| `PROXY_API_KEY` | **Secret**（密钥） | 可选 | 第三方客户端独立代理密钥（不设则直接用 `ACCESS_KEY`，也可在 `/status` 网页一键生成） |
+| `DEFAULT_MODEL` | 变量（Text） | 可选 | 第三方客户端传入未登记模型名时的默认回退模型，默认为 `auto` |
 
 ### 第 2 步：部署到 Cloudflare Workers
 

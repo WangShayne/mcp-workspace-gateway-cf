@@ -41,7 +41,7 @@ if (!existsSync(bundlePath)) {
 }
 
 const fileSecrets = loadSecretsFile();
-const accessKey = process.env.ACCESS_KEY?.trim() || fileSecrets.ACCESS_KEY || fileSecrets.OWNER_LOGIN_CODE || '';
+const accessKey = process.env.ACCESS_KEY?.trim() || fileSecrets.ACCESS_KEY || '';
 const apiBase = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(workerName)}`;
 const authHeaders = { Authorization: `Bearer ${apiToken}` };
 

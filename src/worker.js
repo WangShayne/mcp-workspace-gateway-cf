@@ -62,14 +62,13 @@ function textResp(text, status = 200, extraHeaders = {}) {
 }
 
 function resolveSecrets(env) {
-  const accessKey = env.ACCESS_KEY?.trim() || env.OWNER_LOGIN_CODE?.trim() || '';
-  const loginHash = accessKey ? sha256(accessKey) : (env.OWNER_LOGIN_HASH?.trim() || '');
-  if (!/^[a-f0-9]{64}$/.test(loginHash)) {
-    throw Error('缺少 ACCESS_KEY Secret（或旧版 OWNER_LOGIN_HASH）。请在 Cloudflare Worker 的 Settings → Variables and Secrets 中添加一个 Secret 类型的 ACCESS_KEY。');
+  const accessKey = env.ACCESS_KEY?.trim() || '';
+  if (accessKey.length < 8) {
+    throw Error('缺少 ACCESS_KEY Secret（至少 8 位）。请在 Cloudflare Worker 的 Settings → Variables and Secrets 中添加一个 Secret 类型的 ACCESS_KEY。');
   }
-  const eventKeyRaw = env.EVENT_KEY?.trim() || `dot-bridge-event:${loginHash}`;
-  const eventKey = Buffer.from(sha256(eventKeyRaw), 'hex');
-  const envProxyKey = env.PROXY_API_KEY?.trim() || env.API_KEY?.trim() || '';
+  const loginHash = sha256(accessKey);
+  const eventKey = Buffer.from(sha256(`dot-bridge-event:${loginHash}`), 'hex');
+  const envProxyKey = env.PROXY_API_KEY?.trim() || '';
   const envProxyHash = envProxyKey ? sha256(envProxyKey) : null;
   return { loginHash, eventKey, envProxyHash };
 }
@@ -800,7 +799,7 @@ export class WorkspaceGatewayDO extends DurableObject {
         resource,
         scope
       }, 300);
-      const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dot Bridge 授权</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:grid;place-items:center;min-height:100vh;margin:0;padding:20px}form{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:28px;max-width:380px;width:100%}h1{margin:0 0 8px;font-size:20px}p{margin:0 0 18px;color:#94a3b8;font-size:13.5px;line-height:1.5}input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:9px;border:1px solid #475569;background:#0f172a;color:#f8fafc;font-size:14px;margin-bottom:14px}button{width:100%;padding:10px;border-radius:9px;border:0;background:#4f46e5;color:#fff;font-size:14px;font-weight:600;cursor:pointer}</style></head><body><form method="post" action="/authorize"><h1>连接 ChatGPT Dot</h1><p>请输入你在 Cloudflare 设置的访问密钥（ACCESS_KEY / 初始授权码），授权后即可直接使用，无需额外后台启用步骤。</p><input type="hidden" name="nonce" value="${nonce}"><input type="password" name="password" placeholder="输入 ACCESS_KEY" autocomplete="off" required autofocus><button>确认授权</button></form></body></html>`;
+      const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dot Bridge 授权</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:grid;place-items:center;min-height:100vh;margin:0;padding:20px}form{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:28px;max-width:380px;width:100%}h1{margin:0 0 8px;font-size:20px}p{margin:0 0 18px;color:#94a3b8;font-size:13.5px;line-height:1.5}input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:9px;border:1px solid #475569;background:#0f172a;color:#f8fafc;font-size:14px;margin-bottom:14px}button{width:100%;padding:10px;border-radius:9px;border:0;background:#4f46e5;color:#fff;font-size:14px;font-weight:600;cursor:pointer}</style></head><body><form method="post" action="/authorize"><h1>连接 ChatGPT Dot</h1><p>请输入你在 Cloudflare 设置的访问密钥（ACCESS_KEY），授权后即可直接使用，无需额外后台启用步骤。</p><input type="hidden" name="nonce" value="${nonce}"><input type="password" name="password" placeholder="输入 ACCESS_KEY" autocomplete="off" required autofocus><button>确认授权</button></form></body></html>`;
       return new Response(html, {
         status: 200,
         headers: {
