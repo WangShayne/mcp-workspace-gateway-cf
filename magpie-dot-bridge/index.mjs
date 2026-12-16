@@ -136,17 +136,14 @@ const CLOSED_NOTICE_RE = /<(system-reminder|environment_context|environment-cont
 const PURE_NOTICE_RE = /^<(?:system-reminder|environment_context|environment-context|task-notification|job-notification|background-job|collaboration_mode|turn_aborted|permissions\s+instructions)\b|^Time sampled while prepar(?:ing|ed)\b|^background job \S+ \([\s\S]*?\) (?:finished|failed|completed|exited|stopped|cancelled)\s*\[status:/i;
 
 function extractHistory(messages) {
-  // Collect up to 10 recent clean user/assistant turns from client messages (before the final user turn).
+  // Pass full conversation history without artificial length or turn caps.
   const out = [];
-  let budget = 16000;
-  for (let i = messages.length - 2; i >= 0 && out.length < 20 && budget > 300; i--) {
+  for (let i = 0; i < messages.length - 1; i++) {
     const m = messages[i];
     if (m.role !== 'user' && m.role !== 'assistant') continue;
     const content = msgText(m).trim();
     if (!content) continue;
-    const clipped = content.slice(0, Math.min(3000, budget));
-    budget -= clipped.length;
-    out.unshift({ role: m.role, content: clipped });
+    out.push({ role: m.role, content });
   }
   return out;
 }
@@ -246,7 +243,7 @@ async function handle(input, init, auth) {
 
   const clientInstructions = body.messages
     .filter(m => m.role === 'system' || m.role === 'developer')
-    .map(m => ({ role: m.role, text: msgText(m).slice(0, 12000) }))
+    .map(m => ({ role: m.role, text: msgText(m) }))
     .filter(x => x.text.trim());
 
   const notices = [];
@@ -261,7 +258,7 @@ async function handle(input, init, auth) {
     if (PURE_NOTICE_RE.test(stripped)) { notices.push(stripped); continue; }
     cleaned.push(stripped === raw ? m : { ...m, content: stripped });
   }
-  const runtimeContext = [...new Set(notices)].slice(-6);
+  const runtimeContext = [...new Set(notices)];
   body.messages = cleaned;
 
   let lastMsg = body.messages.at(-1);
@@ -611,8 +608,8 @@ async function handle(input, init, auth) {
 export default async function DotBridge() {
   const describe = () => Object.fromEntries([...models].map(([sku, t]) => [sku, {
     name: t.name,
-    limit: { context: 65536, output: 32768 },
-    context: 65536,
+    limit: { context: 2000000, output: 200000 },
+    context: 2000000,
     tool_call: true,
     reasoning: t.efforts.length > 0 || !!t.fixedEffort,
     ...(t.efforts.length ? { variants: toVariants(t.efforts) } : {})
@@ -676,7 +673,7 @@ export default async function DotBridge() {
           headers: {},
           options: {},
           cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-          limit: { context: 65536, output: 32768 },
+          limit: { context: 2000000, output: 200000 },
           capabilities: { temperature: false, reasoning: t.efforts.length > 0 || !!t.fixedEffort, attachment: false, toolcall: true, input: { text: true, image: false }, output: { text: true } },
           variants: toVariants(t.efforts)
         }]));

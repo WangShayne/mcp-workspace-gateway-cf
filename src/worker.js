@@ -6,6 +6,7 @@ import { z } from 'zod';
 import statusHtml from './status.html';
 import { wrapDurableSqlite } from './cf-sqlite.js';
 import { handleMcpRequest } from './protocol.js';
+import { handleProxyRequest, isProxyPath } from './proxy.js';
 
 const VERSION = '2.0.0';
 const INDEFINITE = 253402300799000;
@@ -68,7 +69,9 @@ function resolveSecrets(env) {
   }
   const eventKeyRaw = env.EVENT_KEY?.trim() || `dot-bridge-event:${loginHash}`;
   const eventKey = Buffer.from(sha256(eventKeyRaw), 'hex');
-  return { loginHash, eventKey };
+  const envProxyKey = env.PROXY_API_KEY?.trim() || env.API_KEY?.trim() || '';
+  const envProxyHash = envProxyKey ? sha256(envProxyKey) : null;
+  return { loginHash, eventKey, envProxyHash };
 }
 
 async function deliverWebhook(sub, body, eventId) {
@@ -570,7 +573,6 @@ export class WorkspaceGatewayDO extends DurableObject {
       const actualName = Object.hasOwn(map, name) ? map[name] : Object.values(map).includes(name) ? name : null;
       if (!actualName) throw Error(`工具 "${name}" 不在本轮 localTools 目录中，请使用 local_agent__ 前缀原样名称`);
       const argsJson = JSON.stringify(args);
-      if (argsJson.length > 524288) throw Error('工具参数超过 512KB 上限，请分批处理');
 
       const digest = sha256(JSON.stringify(canonical({ actualName, args })));
       let callRow = db.prepare('SELECT * FROM v2_calls WHERE task_id=? AND request_id=?').get(taskId, requestId);
@@ -638,7 +640,7 @@ export class WorkspaceGatewayDO extends DurableObject {
       description: 'Stream a brief public progress update back to the local client while working on a long task.',
       inputSchema: z.strictObject({
         taskId: z.string().uuid(),
-        text: z.string().min(1).max(1000)
+        text: z.string().min(1)
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       _meta: secMeta
@@ -655,7 +657,7 @@ export class WorkspaceGatewayDO extends DurableObject {
       description: 'Deliver the final response for a claimed task back to the local client.',
       inputSchema: z.strictObject({
         taskId: z.string().uuid(),
-        text: z.string().min(1).max(64000)
+        text: z.string().min(1)
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       _meta: secMeta
@@ -695,12 +697,26 @@ export class WorkspaceGatewayDO extends DurableObject {
     const method = request.method.toUpperCase();
     const reqOrigin = request.headers.get('origin');
 
-    // Origin guard (allow self + official ChatGPT web origins)
+    this.cleanup(false);
+
+    // 0) Third-party Reverse Proxy APIs (OpenAI Compatible / OpenAI Responses / Claude Messages) — CORS enabled
+    if (isProxyPath(path)) {
+      const storedProxy = this.getMeta('proxy_key');
+      const verifyProxyKey = raw => {
+        const digest = sha256(raw);
+        if (safeEqual(digest, secrets.loginHash)) return true;
+        if (secrets.envProxyHash && safeEqual(digest, secrets.envProxyHash)) return true;
+        if (storedProxy?.hash && safeEqual(digest, storedProxy.hash)) return true;
+        return false;
+      };
+      const defaultModel = this.getMeta('proxy_default_model') || this.env.DEFAULT_MODEL?.trim() || 'auto';
+      return handleProxyRequest(request, path, this, verifyProxyKey, defaultModel);
+    }
+
+    // Origin guard for OAuth & status console (allow self + official ChatGPT web origins)
     if (reqOrigin && !['https://chatgpt.com', 'https://chat.openai.com', origin].includes(reqOrigin)) {
       return new Response(null, { status: 403 });
     }
-
-    this.cleanup(false);
 
     // 1) Health check
     if (path === '/health' && method === 'GET') {
@@ -890,11 +906,11 @@ export class WorkspaceGatewayDO extends DurableObject {
         return jsonResp({ ok: true, version: VERSION, subscriptions, hasOAuth: oauthGrants > 0, pending, lastEvent: this.getMeta('last_event') });
       }
 
-      // POST /api/tasks — create task and push work.ready
+      // POST /api/tasks — create task and push work.ready (no artificial prompt/history length limits)
       if (path === '/api/tasks' && method === 'POST') {
         const body = await request.json().catch(() => null);
-        if (!body || typeof body.prompt !== 'string' || !body.prompt.trim() || body.prompt.length > 64000) {
-          return jsonResp({ error: 'prompt 无效或超过长度上限' }, 400);
+        if (!body || typeof body.prompt !== 'string' || !body.prompt.trim()) {
+          return jsonResp({ error: 'prompt 不能为空' }, 400);
         }
         const taskId = typeof body.taskId === 'string' && /^[a-f0-9-]{36}$/i.test(body.taskId) ? body.taskId : randomUUID();
         const sessionId = typeof body.sessionId === 'string' ? body.sessionId.slice(0, 128) : null;
@@ -902,12 +918,11 @@ export class WorkspaceGatewayDO extends DurableObject {
         const effort = typeof body.reasoningEffort === 'string' ? body.reasoningEffort.slice(0, 32) : null;
         const payload = JSON.stringify({
           prompt: body.prompt,
-          history: Array.isArray(body.history) ? body.history.slice(-12) : [],
+          history: Array.isArray(body.history) ? body.history : [],
           tools: Array.isArray(body.tools) ? body.tools : [],
           toolNameMap: body.toolNameMap && typeof body.toolNameMap === 'object' ? body.toolNameMap : {},
           executionContext: body.executionContext && typeof body.executionContext === 'object' ? body.executionContext : {}
         });
-        if (payload.length > 700000) return jsonResp({ error: '请求上下文与工具目录超过 700KB 上限' }, 413);
 
         const now = Date.now();
         this.db.prepare("INSERT OR REPLACE INTO v2_tasks(id, session_id, status, claimant, model, effort, payload, result, error, created, updated, expires) VALUES(?,?,'ready',NULL,?,?,?,NULL,NULL,?,?,?)")
@@ -984,10 +999,7 @@ export class WorkspaceGatewayDO extends DurableObject {
         }
 
         const raw = typeof body.content === 'string' ? body.content : JSON.stringify(body.content ?? '');
-        const bytes = Buffer.from(raw, 'utf8');
-        const data = bytes.length > 131072
-          ? { truncated: true, originalBytes: bytes.length, text: bytes.subarray(0, 131072).toString('utf8') }
-          : { text: raw };
+        const data = { text: raw };
 
         this.db.prepare("UPDATE v2_calls SET state='completed', result=?, updated=? WHERE id=?").run(JSON.stringify({ data, catalogChanged }), Date.now(), call.id);
         this.wakeTool(call.id);
@@ -1067,6 +1079,7 @@ export class WorkspaceGatewayDO extends DurableObject {
         const oauthAccess = this.db.prepare("SELECT count(*) AS n FROM v2_oauth WHERE kind='access' AND expires>?").get(now).n;
         const subs = this.db.prepare('SELECT id, created, expires FROM v2_subs WHERE expires>?').all(now);
         const tasks = this.db.prepare('SELECT id, session_id, status, model, effort, created, updated FROM v2_tasks WHERE expires>? ORDER BY created DESC LIMIT 30').all(now);
+        const storedProxy = this.getMeta('proxy_key');
         return jsonResp({
           version: VERSION,
           origin,
@@ -1075,8 +1088,34 @@ export class WorkspaceGatewayDO extends DurableObject {
           subscriptions: subs,
           tasks,
           lastEvent: this.getMeta('last_event'),
-          recentCalls: this.recentCalls
+          recentCalls: this.recentCalls,
+          proxyKeyHint: storedProxy?.hint ?? (secrets.envProxyHash ? '已通过环境变量配置' : null),
+          proxyDefaultModel: this.getMeta('proxy_default_model') || this.env.DEFAULT_MODEL?.trim() || 'auto'
         });
+      }
+
+      if (path === '/console/proxy-key' && method === 'POST') {
+        const b = await request.json().catch(() => ({}));
+        const custom = typeof b?.key === 'string' ? b.key.trim() : '';
+        if (custom && (custom.length < 8 || custom.length > 128 || /\s/.test(custom))) {
+          return jsonResp({ error: '自定义密钥长度需为 8–128 位且不含空格' }, 400);
+        }
+        const key = custom || ('sk-dot-' + randomBytes(24).toString('base64url'));
+        const hint = key.slice(0, 7) + '…' + key.slice(-4);
+        this.setMeta('proxy_key', { hash: sha256(key), hint, created: Date.now() });
+        return jsonResp({ key, hint }, 201);
+      }
+
+      if (path === '/console/proxy-key' && method === 'DELETE') {
+        this.db.prepare("DELETE FROM v2_meta WHERE key='proxy_key'").run();
+        return new Response(null, { status: 204 });
+      }
+
+      if (path === '/console/proxy-model' && method === 'POST') {
+        const b = await request.json().catch(() => ({}));
+        const model = typeof b?.model === 'string' ? b.model.trim().slice(0, 64) : 'auto';
+        this.setMeta('proxy_default_model', model || 'auto');
+        return new Response(null, { status: 204 });
       }
 
       if (path === '/console/clear-tasks' && method === 'POST') {

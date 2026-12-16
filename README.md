@@ -9,6 +9,22 @@
 - **零反向 WebSocket**：本机插件通过纯 HTTPS 长轮询接入 Durable Object，无断连重连、无 55 秒心跳、无 2KB Attachment 限制，空闲自动休眠，**稳定运行在 Cloudflare 免费计划**。
 - **原生适配 Codex / DSH / OpenCode**：自动处理 `developer` 消息、`input_text`、`<environment_context>`、本地秒回后台标题请求，并支持跨模型对话上下文衔接与按 `(会话, 目录)` 严格隔离。
 
+- **不限制上下文与消息长度**：移除原版 64K 上下文、16KB 历史截断、64KB 回复与 128KB 工具返回截断限制；完整透传长上下文与长输出。
+- **内置三协议反代接口（OpenAI 兼容 / OpenAI / Claude）**：无需 Magpie，也可直接配置 API Base URL 与密钥接入任意第三方客户端（Cherry Studio、Cline、Roo Code、LobeChat、Codex CLI、Claude Code、Anthropic/OpenAI SDK 等），支持 SSE 流式输出与多轮原生工具回调。
+
+---
+
+## 第三方客户端反代接口（支持 `ACCESS_KEY` 或 `/status` 生成的独立 `sk-dot-…` 密钥）
+
+| 协议 | Base URL | 实际端点 | 鉴权方式 | 典型客户端 |
+| :--- | :--- | :--- | :--- | :--- |
+| **OpenAI 兼容** | `https://<域名>/v1`（或 `/openai-compatible/v1`） | `POST /v1/chat/completions`<br>`GET /v1/models` | `Authorization: Bearer <Key>` | Cherry Studio / Cline / LobeChat / OpenCode |
+| **OpenAI 官方** | `https://<域名>/v1`（或 `/openai/v1`） | `POST /v1/responses`<br>`GET /v1/models` | `Authorization: Bearer <Key>` | Codex CLI / OpenAI Responses SDK |
+| **Claude (Anthropic)** | `https://<域名>`（或 `/claude`） | `POST /v1/messages`<br>`POST /v1/messages/count_tokens` | `x-api-key: <Key>` 或 `Bearer <Key>` | Claude Code / Anthropic SDK / Cursor |
+
+- **指定模型与推理强度**：模型填 `models.json` 中的型号（如 `gpt-6.3-astra`、`gpt-6.2-sol`、`gpt-auto`），无独立推理强度开关的客户端可直接用冒号简写（如 `gpt-6.3-astra:ultra`、`gpt-6.3-astra:persistent`）；第三方客户端传入未登记的型号名（如 `claude-sonnet-4-5`）时自动平滑回退到默认模型（可在 `/status` 或环境变量 `DEFAULT_MODEL` 指定）。
+- **独立代理密钥**：在 `https://<域名>/status` 可一键随机生成或自定义 `sk-dot-…` 代理密钥，也可在 Cloudflare Secrets 中设置 `PROXY_API_KEY`（或直接复用 `ACCESS_KEY`）。
+
 ---
 
 ## 三步完成部署（免 Wrangler，纯网页操作）

@@ -71,6 +71,31 @@
     </div>
 
     <div class="card">
+      <div class="row">
+        <h2>第三方客户端反代接口（OpenAI 兼容 / OpenAI / Claude）</h2>
+        <div class="row">
+          <button id="genProxyKey" class="primary">生成独立 API Key</button>
+          <button id="delProxyKey" class="danger" hidden>撤销独立 Key</button>
+        </div>
+      </div>
+      <p class="muted" style="margin:6px 0 10px">支持直接使用 <code>ACCESS_KEY</code>，也可点击右上角生成独立 <code>sk-dot-…</code> 代理密钥（当前：<code id="proxyHint">仅 ACCESS_KEY</code>）。</p>
+      <div id="issuedKeyBox" class="card" style="background:var(--card2);margin-bottom:10px" hidden>
+        <div class="row">
+          <span>新生成的代理 API Key（仅显示一次）：<code id="issuedKeyVal"></code></span>
+          <button id="copyProxyKey" style="padding:4px 10px;font-size:12px">复制 Key</button>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>协议类型</th><th>第三方客户端 Base URL</th><th>实际路径 / 鉴权头</th></tr></thead>
+        <tbody>
+          <tr><td><strong>OpenAI 兼容</strong><br><span class="muted">Cherry Studio / Cline / LobeChat</span></td><td><code id="urlOpenAiCompat"></code></td><td><code>POST /v1/chat/completions</code><br><span class="muted">Authorization: Bearer &lt;Key&gt;</span></td></tr>
+          <tr><td><strong>OpenAI 官方</strong><br><span class="muted">Codex CLI / Responses API</span></td><td><code id="urlOpenAi"></code></td><td><code>POST /v1/responses</code><br><span class="muted">Authorization: Bearer &lt;Key&gt;</span></td></tr>
+          <tr><td><strong>Claude (Anthropic)</strong><br><span class="muted">Claude Code / Anthropic SDK</span></td><td><code id="urlClaude"></code></td><td><code>POST /v1/messages</code><br><span class="muted">x-api-key 或 Bearer &lt;Key&gt;</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
       <h2>最近任务队列</h2>
       <div id="tasksBox"></div>
     </div>
@@ -121,6 +146,11 @@ async function refresh(){
     $('stamp').textContent='更新于 '+fmt(Date.now());
     $('mcpUrl').textContent=d.mcpUrl;
     $('magpieHint').textContent=d.origin;
+    $('urlOpenAiCompat').textContent=d.origin+'/v1';
+    $('urlOpenAi').textContent=d.origin+'/openai/v1';
+    $('urlClaude').textContent=d.origin+'/claude';
+    $('proxyHint').textContent=d.proxyKeyHint||'未单独生成（可用 ACCESS_KEY）';
+    $('delProxyKey').hidden=!d.proxyKeyHint||d.proxyKeyHint==='已通过环境变量配置';
     $('kOauth').textContent=d.oauthAccess>0?'已授权 ('+d.oauthAccess+')':'未授权';
     $('kSubs').textContent=d.subscriptions.length?'已订阅 ('+d.subscriptions.length+')':'未订阅';
     const ev=d.lastEvent;
@@ -149,6 +179,19 @@ $('clearTasks').onclick=async()=>{if(!confirm('取消所有待领取和执行中
 $('resetDot').onclick=async()=>{if(!confirm('清空当前 OAuth 凭据与 work.ready 订阅？（需在 ChatGPT 重新连接）'))return;await api('reset-dot','POST');toast('已重置 Dot 授权');refresh()};
 $('copyUrl').onclick=async()=>{await navigator.clipboard.writeText($('mcpUrl').textContent);toast('已复制 MCP 地址')};
 $('copyPrompt').onclick=async()=>{await navigator.clipboard.writeText(DOT_PROMPT);toast('已复制给 Dot 的监听指令')};
+$('genProxyKey').onclick=async()=>{
+  const custom=prompt('可选：输入自定义代理 API Key（留空自动随机生成 sk-dot-…）','');
+  if(custom===null)return;
+  try{
+    const r=await api('proxy-key','POST',custom.trim()?{key:custom.trim()}:{});
+    $('issuedKeyVal').textContent=r.key;
+    $('issuedKeyBox').hidden=false;
+    toast('代理 API Key 已生成');
+    refresh();
+  }catch(e){toast(e.message)}
+};
+$('copyProxyKey').onclick=async()=>{await navigator.clipboard.writeText($('issuedKeyVal').textContent);toast('已复制代理 API Key')};
+$('delProxyKey').onclick=async()=>{if(!confirm('撤销当前独立代理 Key？'))return;await api('proxy-key','DELETE');$('issuedKeyBox').hidden=true;toast('已撤销独立代理 Key');refresh()};
 
 refresh();
 setInterval(()=>{if(!$('app').hidden&&!document.hidden)refresh()},8000);

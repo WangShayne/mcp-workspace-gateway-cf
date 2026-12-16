@@ -39,7 +39,6 @@ export async function handleMcpRequest(request, server, { version: serverVersion
   let body;
   try {
     const raw = await request.text();
-    if (raw.length > 1024 * 1024) return new Response('Payload Too Large', { status: 413 });
     body = raw ? JSON.parse(raw) : null;
   } catch {
     onTrace?.({ method: 'parse_error', status: 400, error: 'json_parse', ms: Date.now() - start });
