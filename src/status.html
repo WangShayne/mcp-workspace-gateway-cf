@@ -114,7 +114,7 @@ const DOT_PROMPT=`请先调用 gateway_status 确认连接正常，再为本连�
 1. 先调用 get_pending_tasks 查看待办和 executionConfig（目标模型、推理强度及 configChanged），再由主线程调用 claim_task(taskId) 领取任务。
 2. 模型与子代理路由：
    - 若目标模型为 auto：由当前主线程直接处理并交付。
-   - 若目标模型非 auto：由主线程担任 MCP 代理（负责 call_local_tool / get_local_tool_result / report_progress / complete_task，避免新建零历史子代理看不到 MCP 工具），同时并行创建 2 个全新的、不继承主线程历史且不跨会话复用的独立子代理——子任务 1 原生指定目标 model 与 reasoning_effort 执行核心任务（完整传递 prompt、history、clientInstructions 与本地工具结果），子任务 2 用 gpt-6-luna / low（禁用工具）生成 ≤60 字核对清单（仅内部参考，不混入正文）；创建后调用 report_progress 上报 DOT_EXEC_RECEIPT 回执，最后由主线程原样交付子任务 1 的结果。若账号不支持该模型/强度，请如实返回原错，严禁静默降级。
+   - 若目标模型非 auto：由主线程担任 MCP 代理（负责 call_local_tool / get_local_tool_result / report_progress / complete_task，避免新建零历史子代理看不到 MCP 工具），同时并行创建 2 个全新的、不继承主线程历史且不跨会话复用的独立子代理——子任务 1 原生指定目标 model 与 reasoning_effort 执行核心任务（完整传递 prompt、history、clientInstructions 与本地工具结果），子任务 2 用 gpt-6-luna / low（仅在提示词要求其不调用任何工具，无需平台参数禁用）生成 ≤60 字核对清单（仅内部参考，不混入正文）；创建后调用 report_progress 上报 DOT_EXEC_RECEIPT 回执，最后由主线程原样交付子任务 1 的结果。若账号不支持该模型/强度，请如实返回原错，严禁静默降级。
 3. 本地工具回调：如需读写本机文件、运行命令或调用插件，使用 call_local_tool 传入 localTools 中原样的 local_agent__* 名称与参数（不要用云端沙箱代替本机）；若超时未完，再用 get_local_tool_result(taskId, callId) 继续等待。
 4. 完成后调用 complete_task(taskId, text) 提交最终回答。`;
 $('dotPrompt').textContent=DOT_PROMPT;

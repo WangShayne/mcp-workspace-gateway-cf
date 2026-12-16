@@ -467,7 +467,7 @@ export class WorkspaceGatewayDO extends DurableObject {
 1. 主线程仅作 MCP 代理与调度层：负责 claim_task、call_local_tool / get_local_tool_result、report_progress 与 complete_task（避免零历史子代理看不到 MCP 工具），不要用主线程默认模型代答。
 2. 并行创建 2 个全新的、不继承主线程历史且不跨会话复用的独立子代理：
    - 子任务 1（核心执行者）：原生指定 model="${model}"${effort ? `、reasoning_effort="${effort}"` : ''}，完整传递 prompt、history、clientInstructions、cwdHint 与 localTools；若需操作本机，由子任务 1 给出精确的 local_agent__* 工具名和参数，主线程通过 call_local_tool 执行后把真实结果回传给子任务 1 继续。
-   - 子任务 2（轻量核对清单）：原生指定 model="gpt-6-luna"、reasoning_effort="low"、禁用工具，独立列出 ≤60 字的 3 条边界/格式核对项供主线程交付前快速复核（严禁混入最终回答）。
+   - 子任务 2（轻量核对清单）：原生指定 model="gpt-6-luna"、reasoning_effort="low"，在提示词中告知其不调用任何工具，仅独立列出 ≤60 字的 3 条边界/格式核对项供主线程交付前快速复核（严禁混入最终回答）。
 3. 创建成功后先调用 report_progress(taskId, "DOT_EXEC_RECEIPT|model=${model}|effort=${effortLabel}|subagent=fresh_zero_history") 汇报已生效配置；若当前账号不支持该模型或推理强度导致创建失败，请如实通过 complete_task 返回 "DOT_EXEC_BLOCKED|<原始错误>"，不要静默降级为其他模型。
 4. 完成后由主线程通过 complete_task(taskId, text) 原样交付子任务 1 的最终回答（不要混入子任务 2 清单）。`;
       return {
