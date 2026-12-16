@@ -391,7 +391,9 @@ async function handle(input, init, auth) {
 
   // ---- Determine mode: resume / tool-result / new task ----
   const pinnedEffort = source && !modelEntry.fixedEffort ? store.getEffort(sid) : null;
-  const effectiveEffort = modelEntry.fixedEffort ?? (pinnedEffort && modelEntry.efforts.includes(pinnedEffort) ? pinnedEffort : effortRes.value);
+  const effortProvided = Object.hasOwn(body, 'reasoning_effort') || Object.hasOwn(body.reasoning ?? {}, 'effort') || Object.hasOwn(body, 'effort') || Object.hasOwn(body.metadata ?? {}, 'reasoning_effort') || req.headers.has('x-dot-reasoning-effort');
+  const defaultAstraEffort = !effortProvided && !pinnedEffort && effortRes.value === null && /^gpt-6\.[23]-astra$/.test(modelEntry.preference) && modelEntry.efforts.includes('high') ? 'high' : null;
+  const effectiveEffort = modelEntry.fixedEffort ?? (pinnedEffort && modelEntry.efforts.includes(pinnedEffort) ? pinnedEffort : effortRes.value) ?? defaultAstraEffort;
   const { presented: aliasedTools, map: toolNameMap } = buildToolAliases(callerTools);
   const executionContext = {
     cwdHint: cwd || null,
@@ -515,7 +517,8 @@ async function handle(input, init, auth) {
         if (Array.isArray(ev.progress)) {
           for (const p of ev.progress) {
             if (p?.text) {
-              think(`[Dot 进度] ${p.text}\n`);
+              const prefix = /^DOT_EXEC_(?:RECEIPT|BLOCKED)/i.test(p.text.trim()) ? '[Dot Bridge 已签收] ' : '[Dot 进度] ';
+              think(`${prefix}${p.text}\n`);
               lastThinkAt = Date.now();
             }
           }

@@ -450,10 +450,38 @@ export class WorkspaceGatewayDO extends DurableObject {
       return mcpResult({ ok: true, version: VERSION, subscriptions: subs, readyTasks: ready, runningTasks: running, lastEvent: self.getMeta('last_event') });
     });
 
+    const buildExecutionConfig = t => {
+      const model = t.model || 'auto';
+      const effort = t.effort || null;
+      const prev = t.session_id
+        ? db.prepare("SELECT model, effort FROM v2_tasks WHERE session_id=? AND id<>? AND status IN ('running','done') AND created<=? ORDER BY created DESC LIMIT 1").get(t.session_id, t.id, t.created)
+        : null;
+      const configChanged = !!prev && ((prev.model || 'auto') !== model || (prev.effort || null) !== effort);
+      const effortSpec = effort ? `reasoning_effort="${effort}"` : '默认推理强度';
+      const effortLabel = effort ?? 'default';
+      const claimRule = model === 'auto'
+        ? '目标模型为 auto：由当前主线程直接执行 claim_task、按需 call_local_tool 与 complete_task，无需创建子代理。'
+        : `【模型与推理强度子代理执行规则】目标配置：model="${model}"，${effortSpec}。${configChanged ? `（本会话已从 ${prev.model || 'auto'}/${prev.effort || '默认'} 切换配置，严禁复用旧子代理，须新建零历史子代理并交接 history。）` : ''}
+1. 主线程仅作 MCP 代理与调度层：负责 claim_task、call_local_tool / get_local_tool_result、report_progress 与 complete_task（避免零历史子代理看不到 MCP 工具），不要用主线程默认模型代答。
+2. 并行创建 2 个全新的、不继承主线程历史且不跨会话复用的独立子代理：
+   - 子任务 1（核心执行者）：原生指定 model="${model}"${effort ? `、reasoning_effort="${effort}"` : ''}，完整传递 prompt、history、clientInstructions、cwdHint 与 localTools；若需操作本机，由子任务 1 给出精确的 local_agent__* 工具名和参数，主线程通过 call_local_tool 执行后把真实结果回传给子任务 1 继续。
+   - 子任务 2（轻量核对清单）：原生指定 model="gpt-6-luna"、reasoning_effort="low"、禁用工具，独立列出 ≤60 字的 3 条边界/格式核对项供主线程交付前快速复核（严禁混入最终回答）。
+3. 创建成功后先调用 report_progress(taskId, "DOT_EXEC_RECEIPT|model=${model}|effort=${effortLabel}|subagent=fresh_zero_history") 汇报已生效配置；若当前账号不支持该模型或推理强度导致创建失败，请如实通过 complete_task 返回 "DOT_EXEC_BLOCKED|<原始错误>"，不要静默降级为其他模型。
+4. 完成后由主线程通过 complete_task(taskId, text) 原样交付子任务 1 的最终回答（不要混入子任务 2 清单）。`;
+      return {
+        model,
+        reasoningEffort: effort,
+        configChanged,
+        ...(configChanged ? { previousModel: prev.model || 'auto', previousReasoningEffort: prev.effort || null } : {}),
+        strategy: model === 'auto' ? 'main_thread' : 'dual_zero_history_subagent_with_mcp_proxy',
+        claimRule
+      };
+    };
+
     // Tool 2: get_pending_tasks
     server.registerTool('get_pending_tasks', {
       title: 'Get Pending Tasks',
-      description: 'List unclaimed tasks waiting for Dot. Call claim_task(taskId) to start processing a task.',
+      description: 'List unclaimed tasks waiting for Dot, including requested model/reasoningEffort executionConfig. Call claim_task(taskId) to start processing.',
       inputSchema: z.strictObject({}),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
       _meta: secMeta
@@ -466,6 +494,7 @@ export class WorkspaceGatewayDO extends DurableObject {
           sessionId: r.session_id,
           preferredModel: r.model || 'auto',
           reasoningEffort: r.effort || null,
+          executionConfig: buildExecutionConfig(r),
           hasLocalTools: Array.isArray(p.tools) && p.tools.length > 0,
           localToolCount: Array.isArray(p.tools) ? p.tools.length : 0,
           createdAt: new Date(r.created).toISOString()
@@ -473,14 +502,14 @@ export class WorkspaceGatewayDO extends DurableObject {
       });
       return mcpResult({
         tasks,
-        instruction: 'Use claim_task(taskId) to claim a pending task. Use call_local_tool for any local PC actions, and complete_task(taskId, text) to deliver the final answer.'
+        instruction: 'Read executionConfig before claiming. For model="auto", handle directly in the main thread. For a specific model/effort, claim_task in the main thread (acting as MCP proxy) and spawn parallel fresh zero-history subagents per executionConfig.claimRule so the requested model and reasoning_effort take effect.'
       });
     });
 
     // Tool 3: claim_task
     server.registerTool('claim_task', {
       title: 'Claim Task',
-      description: 'Claim a pending task and retrieve its user prompt, conversation history, client instructions, and available local Agent tools.',
+      description: 'Claim a pending task and retrieve its user prompt, conversation history, executionConfig (model/reasoningEffort/subagent rule), client instructions, and available local Agent tools.',
       inputSchema: z.strictObject({ taskId: z.string().uuid() }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       _meta: secMeta
@@ -502,20 +531,22 @@ export class WorkspaceGatewayDO extends DurableObject {
 
       const p = JSON.parse(t.payload);
       const hasTools = Array.isArray(p.tools) && p.tools.length > 0;
+      const executionConfig = buildExecutionConfig(t);
       return mcpResult({
         taskId: t.id,
         sessionId: t.session_id,
         preferredModel: t.model || 'auto',
         reasoningEffort: t.effort || null,
+        executionConfig,
         prompt: p.prompt,
         history: p.history ?? [],
         cwdHint: p.executionContext?.cwdHint ?? null,
         clientInstructions: p.executionContext?.clientInstructions ?? [],
         runtimeContext: p.executionContext?.runtimeContext ?? [],
         ...(hasTools ? { localToolNames: p.tools.map(x => x.function.name), localTools: p.tools } : {}),
-        instruction: hasTools
-          ? 'This request comes from a local Agent on the user PC. For any local file, terminal, or plugin action, call call_local_tool with the exact local_agent__* name from localTools (do NOT use cloud sandbox tools as a substitute). call_local_tool waits up to 30s and returns the result directly; if still pending, call get_local_tool_result. Respect user intent and client constraints. Finish by calling complete_task(taskId, text).'
-          : 'Answer the user prompt using the provided conversation history, then deliver your final reply with complete_task(taskId, text).'
+        instruction: executionConfig.claimRule + (hasTools
+          ? '\n本地工具说明：所有本机文件、终端与插件操作必须由主线程调用 call_local_tool（传入 localTools 中的原样 local_agent__* 名称与参数，不要用云端沙箱代替本机）。call_local_tool 默认等待最多 30 秒并直接返回结果；超时未完时再调 get_local_tool_result。遵守用户意图与 clientInstructions，最终通过 complete_task(taskId, text) 交付。'
+          : '\n纯对话任务：结合 history 完整回答 prompt，最终通过 complete_task(taskId, text) 交付。')
       });
     });
 
