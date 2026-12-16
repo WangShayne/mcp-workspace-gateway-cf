@@ -4,19 +4,16 @@ compatibility_date = "2026-04-01"
 compatibility_flags = ["nodejs_compat"]
 keep_vars = true
 
-# 强烈建议在 Cloudflare 绑定自定义域名（国内访问 workers.dev 易断流）：
-# 取消下方注释并替换为你的域名，同时把 [vars] 里的 GATEWAY_ORIGIN 改为相同地址。
+# 绑定自定义域名（强烈建议，国内访问 workers.dev 易断流）：
+# 可直接在 Cloudflare 网页控制台 → Settings → Domains & Routes 添加，
+# 或取消下方注释填写后推送：
 # routes = [
 #   { pattern = "mcp.example.org", custom_domain = true }
 # ]
 
 [vars]
-AUTH_MODE = "owner"
-OWNER_SUBJECT = "owner"
-# 生产环境强烈建议在 Cloudflare 网页控制台 Variables 中设置 GATEWAY_ORIGIN = "https://mcp.example.org"
-# （已开启 keep_vars = true，网页控制台里设置的变量与 Secret 在后续 Git 自动部署时不会被覆盖）
-STAGED_WRITE_ENABLED = "1"
-STAGED_WRITE_MAX_BYTES = "16384"
+# 可在 Cloudflare 网页控制台 Variables 中设置 GATEWAY_ORIGIN = "https://mcp.example.org"
+# 留空时首次请求自动记忆当前访问的 HTTPS 域名。
 
 [[durable_objects.bindings]]
 name = "GATEWAY"

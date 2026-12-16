@@ -1,140 +1,181 @@
 import { JSONRPCNotificationSchema, JSONRPCRequestSchema, SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/sdk/types.js';
-import { record,toolName } from './console.js';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import {gatewayVersion} from './shared.js';
-const modern='2026-07-28';
-export function minimalServer(){
-  const server=new McpServer({name:'workspace-minimal',version:gatewayVersion});
-  server.registerTool('gateway_status',{
-    description:'Check whether the diagnostic gateway is reachable. Returns no workspace data.',
-    inputSchema:{},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false,idempotentHint:true}
-  },async()=>({content:[{type:'text',text:'Workspace Minimal: online'}]}));
-  return server;
+
+const MODERN_VERSION = '2026-07-28';
+const SUPPORTED_VERSIONS = [MODERN_VERSION, ...SUPPORTED_PROTOCOL_VERSIONS];
+const KNOWN_METHODS = new Set([
+  'server/discover', 'initialize', 'notifications/initialized', 'ping',
+  'tools/list', 'tools/call', 'events/list', 'events/subscribe', 'events/unsubscribe',
+  'resources/list', 'prompts/list'
+]);
+
+const safeVersion = v => (v === undefined ? '-' : typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : 'invalid');
+
+function normalizeTool(tool) {
+  const { name, title, description, annotations, inputSchema } = tool;
+  const schema = {
+    type: 'object',
+    properties: { ...(inputSchema?.properties ?? {}) },
+    additionalProperties: false
+  };
+  if (inputSchema?.required?.length) schema.required = inputSchema.required;
+  const out = { name, title: title ?? name, description, inputSchema: schema, annotations };
+  if (tool._meta?.securitySchemes) out.securitySchemes = tool._meta.securitySchemes;
+  if (tool._meta) out._meta = tool._meta;
+  return out;
 }
 
-// Normalize only the wire description. Execution still uses the original Zod schemas.
-function describe(tool,minimal){
-  const {name,title,description,annotations,inputSchema}=tool;
-  const properties={...inputSchema.properties};
-  if(properties.project?.pattern?.includes('\\p{')) properties.project={type:'string',minLength:1,maxLength:64,description:'项目别名，使用设备清单中的原名'};
-  const schema={type:'object',properties,additionalProperties:false};
-  if(inputSchema.required?.length)schema.required=inputSchema.required;
-  const descriptor={name,description,inputSchema:schema,annotations};
-  if(minimal)return descriptor;
-  descriptor.title=title;
-  const meta={...tool._meta};
-  if(!meta.ui?.resourceUri && meta.ui?.visibility?.includes('app'))delete meta.ui;
-  if(meta.securitySchemes)descriptor.securitySchemes=meta.securitySchemes;
-  descriptor._meta=meta;
-  return descriptor;
-}
-const versions=[modern,...SUPPORTED_PROTOCOL_VERSIONS];
-const methods=new Set(['server/discover','initialize','notifications/initialized','ping','tools/list','tools/call','events/list','events/subscribe','events/unsubscribe','resources/list','resources/read','prompts/list']);
-const safeVersion=v=>v===undefined?'-':typeof v==='string' && /^\d{4}-\d{2}-\d{2}$/.test(v)?v:'invalid';
-
-// Pass new HTTP requests to the very same authenticated tool/event handlers as v1.
-// Never alter a client's protocol header to trick the legacy HTTP validator.
-export async function handleMcp(req,res,server) {
-  const body=req.body;
-  const method=body?.method;
-  const meta=body?.params?._meta?.['io.modelcontextprotocol/protocolVersion'];
-  const header=req.get('mcp-protocol-version');
-  const version=meta??header;
-  const modernRequest=method!=='initialize' && (method==='server/discover'||meta!==undefined||header===modern);
-  const trace={method:methods.has(method)?method:'other',header:safeVersion(header),meta:safeVersion(meta),mode:modernRequest?'modern':'legacy'};
-  const minimal=req.route.path==='/mcp-minimal';
-  trace.endpoint=minimal?'minimal':'main';
-  const start=Date.now();
-  if(method==='tools/call')trace.tool=toolName(body.params?.name);
-  function observe(message){
-    if(message.error)trace.error=Number.isInteger(message.error.code)?message.error.code:'rpc_error';
-    if(message.result?.isError)trace.error='tool_error';
-    if(method==='tools/list'&&Array.isArray(message.result?.tools)){
-      message.result.tools=message.result.tools.map(tool=>describe(tool,minimal));
-      trace.count=message.result.tools.length;
-      trace.names=message.result.tools.map(t=>toolName(t.name));
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store'
     }
-    if(method==='events/list')trace.count=message.result?.events?.length;
+  });
+}
+
+export async function handleMcpRequest(request, server, { version: serverVersion = '2.0.0', onTrace } = {}) {
+  const start = Date.now();
+  let body;
+  try {
+    const raw = await request.text();
+    if (raw.length > 1024 * 1024) return new Response('Payload Too Large', { status: 413 });
+    body = raw ? JSON.parse(raw) : null;
+  } catch {
+    onTrace?.({ method: 'parse_error', status: 400, error: 'json_parse', ms: Date.now() - start });
+    return jsonResponse({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
   }
-  res.once('finish',()=>{
-    trace.status=res.statusCode;trace.ms=Date.now()-start;
-    record(trace);
-    console.info(new Date().toISOString(),'mcp',JSON.stringify(trace));
-  });
-  res.once('close',()=>{
-    if(!res.writableFinished&&method==='tools/call'&&['worker_wait_boundary','matrix_wait'].includes(body.params?.name)){
-      const closed={...trace,closedEarly:true,ms:Date.now()-start};record(closed);
-      console.info(new Date().toISOString(),'mcp',JSON.stringify(closed));
+
+  const method = body?.method;
+  const metaVersion = body?.params?._meta?.['io.modelcontextprotocol/protocolVersion'];
+  const headerVersion = request.headers.get('mcp-protocol-version') ?? undefined;
+  const requestedVersion = metaVersion ?? headerVersion;
+  const modern = method !== 'initialize' && (method === 'server/discover' || metaVersion !== undefined || headerVersion === MODERN_VERSION);
+
+  const trace = {
+    method: KNOWN_METHODS.has(method) ? method : 'other',
+    tool: method === 'tools/call' ? String(body?.params?.name ?? 'unknown').slice(0, 64) : undefined,
+    mode: modern ? 'modern' : 'legacy',
+    version: safeVersion(requestedVersion)
+  };
+
+  const finish = (response, errorCode) => {
+    if (errorCode && !trace.error) trace.error = errorCode;
+    trace.status = response.status;
+    trace.ms = Date.now() - start;
+    onTrace?.(trace);
+    return response;
+  };
+
+  const rpcError = (status, code, message, data) => {
+    const id = typeof body?.id === 'string' || typeof body?.id === 'number' ? body.id : null;
+    return finish(jsonResponse({ jsonrpc: '2.0', id, error: { code, message, ...(data !== undefined ? { data } : {}) } }, status), code);
+  };
+
+  const observe = msg => {
+    if (msg.error) trace.error = Number.isInteger(msg.error.code) ? msg.error.code : 'rpc_error';
+    if (msg.result?.isError) trace.error = 'tool_error';
+    if (method === 'tools/list' && Array.isArray(msg.result?.tools)) {
+      msg.result.tools = msg.result.tools.map(normalizeTool);
+      trace.count = msg.result.tools.length;
     }
-    void server.close();
-  });
-  if (!modernRequest) {
-    server.server.onerror=error=>{
-      const msg=String(error?.message??'');
-      trace.error=msg.includes('Unsupported protocol version')?'unsupported_version':msg.includes('JSON')?'json_parse':'sdk_error';
-    };
-    const failLegacy=(status,code,message,data)=>{
-      if(!trace.error)trace.error=code;
-      return res.set('Cache-Control','no-store').status(status).json({jsonrpc:'2.0',id:typeof body?.id==='string'||typeof body?.id==='number'?body.id:null,error:{code,message,data}});
-    };
-    if(header && !versions.includes(header)) {
-      trace.error='unsupported_version';
-      return failLegacy(400,-32000,'Unsupported protocol version',{supported:versions,requested:safeVersion(header)});
+    if (method === 'events/list' && Array.isArray(msg.result?.events)) {
+      trace.count = msg.result.events.length;
     }
-    if(Array.isArray(body)) {
-      trace.shape='batch';
-      return failLegacy(400,-32600,'Batch requests are not supported');
+  };
+
+  if (Array.isArray(body)) return rpcError(400, -32600, 'Batch requests are not supported');
+  if (!body || body.jsonrpc !== '2.0' || typeof method !== 'string') return rpcError(400, -32600, 'Invalid Request');
+  if (body.id === null) return rpcError(400, -32600, 'Invalid Request');
+
+  if (modern) {
+    const mirror = request.headers.get('mcp-method') ?? undefined;
+    const mcpName = request.headers.get('mcp-name') ?? undefined;
+    if (
+      (headerVersion !== undefined && metaVersion !== undefined && headerVersion !== metaVersion) ||
+      (mirror !== undefined && mirror !== method) ||
+      (mcpName !== undefined && mcpName !== (body.params?.name ?? body.params?.uri))
+    ) {
+      return rpcError(400, -32020, 'Header mismatch');
     }
-    if(!body || body.jsonrpc!=='2.0' || typeof method!=='string') {
-      trace.shape='invalid_envelope';
-      return failLegacy(400,-32600,'Invalid Request');
+    if (requestedVersion !== undefined && requestedVersion !== MODERN_VERSION) {
+      return rpcError(400, -32022, 'Unsupported protocol version', { supported: SUPPORTED_VERSIONS, requested: safeVersion(requestedVersion) });
     }
-    if(body.id===null) {
-      trace.shape='null_id';
-      return failLegacy(400,-32600,'Invalid Request');
+    const parsed = JSONRPCRequestSchema.safeParse(body);
+    if (!parsed.success) return rpcError(400, -32600, 'Invalid Request');
+
+    if (method === 'server/discover') {
+      const caps = server.server.getCapabilities();
+      const msg = {
+        jsonrpc: '2.0',
+        id: body.id,
+        result: {
+          supportedVersions: [MODERN_VERSION],
+          capabilities: { tools: {}, ...(caps.events ? { events: {} } : {}) },
+          _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'dot-bridge-gateway', version: serverVersion } },
+          resultType: 'complete'
+        }
+      };
+      return finish(jsonResponse(msg, 200));
     }
-    if(body.id===undefined) {
-      const parsedNotif=JSONRPCNotificationSchema.safeParse(body);
-      if(!parsedNotif.success) return failLegacy(400,-32600,'Invalid Request');
-      const channel={async start(){},async close(){this.onclose?.();},async send(){}};
-      await server.connect(channel);
-      channel.onmessage(parsedNotif.data);
-      return res.set('Cache-Control','no-store').status(202).send('');
-    }
-    const parsedLegacy=JSONRPCRequestSchema.safeParse(body);
-    if(!parsedLegacy.success) return failLegacy(400,-32600,'Invalid Request');
-    const sendLegacy=async message=>{
-      if(res.destroyed || res.writableEnded || message.id!==body.id) return;
-      observe(message);
-      res.set('Cache-Control','no-store').json(message);
-    };
-    const channel={async start(){},async close(){this.onclose?.();},send:sendLegacy};
+
+    return dispatchThroughMcp(server, parsed.data, request.signal, msg => {
+      observe(msg);
+      if (msg.result) msg.result = { ...msg.result, resultType: 'complete' };
+      return finish(jsonResponse(msg, 200));
+    });
+  }
+
+  // Legacy MCP Streamable HTTP (JSON response mode)
+  if (headerVersion && !SUPPORTED_VERSIONS.includes(headerVersion)) {
+    return rpcError(400, -32000, 'Unsupported protocol version', { supported: SUPPORTED_VERSIONS, requested: safeVersion(headerVersion) });
+  }
+  if (body.id === undefined) {
+    const notif = JSONRPCNotificationSchema.safeParse(body);
+    if (!notif.success) return rpcError(400, -32600, 'Invalid Request');
+    const channel = { async start() {}, async close() { this.onclose?.(); }, async send() {} };
     await server.connect(channel);
-    channel.onmessage(parsedLegacy.data);
-    return;
+    channel.onmessage(notif.data);
+    void server.close();
+    return finish(new Response(null, { status: 202, headers: { 'Cache-Control': 'no-store' } }));
   }
-  const fail=(code,message,data)=>{
-    trace.error=code;
-    return res.status(400).json({jsonrpc:'2.0',id:typeof body?.id==='string'||typeof body?.id==='number'?body.id:null,error:{code,message,data}});
-  };
-  const parsed=JSONRPCRequestSchema.safeParse(body);
-  if (!parsed.success) return fail(-32600,'Invalid Request');
-  const mirror=req.get('mcp-method'), name=req.get('mcp-name');
-  if ((header!==undefined && meta!==undefined && header!==meta) ||
-      (mirror!==undefined && mirror!==method) ||
-      (name!==undefined && name!==(body.params?.name??body.params?.uri))) return fail(-32020,'Header mismatch');
-  if (version!==undefined && version!==modern) return fail(-32022,'Unsupported protocol version',{supported:versions,requested:safeVersion(version)});
-  const send=async message=>{
-    if(res.destroyed || res.writableEnded || message.id!==body.id) return;
-    observe(message);
-    if(message.result) message.result={...message.result,resultType:'complete'};
-    res.set('Cache-Control','no-store').json(message);
-  };
-  if(method==='server/discover') {
-    const caps=server.server.getCapabilities();
-    return send({jsonrpc:'2.0',id:body.id,result:{supportedVersions:[modern],capabilities:{tools:{},...(caps.resources?{resources:{}}:{}),...(caps.events?{events:{}}:{})},_meta:{'io.modelcontextprotocol/serverInfo':{name:minimal?'workspace-minimal':'workspace-gateway',version:gatewayVersion}}}});
-  }
-  const channel={async start(){},async close(){this.onclose?.();},send};
-  await server.connect(channel);
-  channel.onmessage(parsed.data);
+
+  const parsed = JSONRPCRequestSchema.safeParse(body);
+  if (!parsed.success) return rpcError(400, -32600, 'Invalid Request');
+
+  return dispatchThroughMcp(server, parsed.data, request.signal, msg => {
+    observe(msg);
+    return finish(jsonResponse(msg, 200));
+  });
+}
+
+function dispatchThroughMcp(server, rpcMessage, signal, buildResponse) {
+  return new Promise(async resolve => {
+    let settled = false;
+    const done = response => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      void server.close();
+      resolve(response);
+    };
+    const onAbort = () => done(new Response(null, { status: 499 }));
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const channel = {
+      async start() {},
+      async close() { this.onclose?.(); },
+      async send(message) {
+        if (message.id !== rpcMessage.id) return;
+        done(buildResponse(message));
+      }
+    };
+    try {
+      await server.connect(channel);
+      channel.onmessage(rpcMessage);
+    } catch (err) {
+      done(jsonResponse({ jsonrpc: '2.0', id: rpcMessage.id, error: { code: -32603, message: err?.message || 'Internal error' } }, 500));
+    }
+  });
 }

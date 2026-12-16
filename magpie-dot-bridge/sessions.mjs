@@ -1,86 +1,116 @@
-// Session associations and turn references never leave this computer.
-import {readFileSync,existsSync,mkdirSync} from 'node:fs';
-import {randomUUID,createHash} from 'node:crypto';
-import {join} from 'node:path';
-const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const day=86400000;
-const stores=new Map();
-export async function sessionStore(root){
-  if(!stores.has(root))stores.set(root,open(root).catch(e=>{stores.delete(root);throw e}));
-  return stores.get(root);
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const sha256 = v => createHash('sha256').update(JSON.stringify(v)).digest('hex');
+const stores = new Map();
+
+export function dataDir() {
+  return process.env.DOT_BRIDGE_HOME || join(homedir(), '.dot-bridge');
 }
-async function open(root){
-  const Database=process.versions.bun?(await import('bun:sqlite')).Database:(await import('node:sqlite')).DatabaseSync;
-  const dir=join(root,'.local'),tasks=join(dir,'tasks');mkdirSync(dir,{recursive:true,mode:0o700});
-  const db=new Database(join(dir,'dot-sessions.sqlite'));
-  db.exec(`PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL;
-    CREATE TABLE IF NOT EXISTS sessions(sid TEXT PRIMARY KEY,device TEXT,project TEXT,dir TEXT,updated INTEGER);
-    CREATE TABLE IF NOT EXISTS turns(task TEXT PRIMARY KEY,sid TEXT,model TEXT,question TEXT,state TEXT,created INTEGER);
-    CREATE INDEX IF NOT EXISTS turn_order ON turns(sid,created DESC);
-    CREATE TABLE IF NOT EXISTS workspaces(device TEXT,dir TEXT,project TEXT,updated INTEGER,PRIMARY KEY(device,dir));
-    CREATE TABLE IF NOT EXISTS answers(task TEXT PRIMARY KEY,digest TEXT);
-    CREATE INDEX IF NOT EXISTS answer_match ON answers(digest);
-    CREATE TABLE IF NOT EXISTS session_overrides(sid TEXT PRIMARY KEY,effort TEXT,updated INTEGER);`);
-  const sql=t=>db.prepare(t);
-  const turnCols=sql('PRAGMA table_info(turns)').all().map(c=>c.name);
-  if(!turnCols.includes('effort'))db.exec('ALTER TABLE turns ADD COLUMN effort TEXT');
-  if(!turnCols.includes('preference'))db.exec('ALTER TABLE turns ADD COLUMN preference TEXT');
-  const binding=sid=>sql('SELECT device,project,dir FROM sessions WHERE sid=?').get(sid);
-  const transaction=fn=>{db.exec('BEGIN IMMEDIATE');try{const v=fn();db.exec('COMMIT');return v}catch(e){db.exec('ROLLBACK');throw e}};
-  const resultPath=t=>join(tasks,t+'.result');
-  function reconcile(sid){
-    const row=sql("SELECT task,created FROM turns WHERE sid=? AND state='pending'").get(sid);
-    if(!row)return;
-    if(existsSync(resultPath(row.task)))finish(row.task);
-    else if(Date.now()-row.created>=day)finish(row.task,'expired');
-    else return row.task;
+
+export async function sessionStore(dir = dataDir()) {
+  if (!stores.has(dir)) {
+    stores.set(dir, openStore(dir).catch(err => { stores.delete(dir); throw err; }));
   }
-  function finish(task,state='done',answer){
-    if(state==='done')sql('INSERT OR REPLACE INTO answers VALUES(?,?)').run(task,hash((answer??readFileSync(resultPath(task),'utf8')).trim()));
-    sql('UPDATE turns SET state=? WHERE task=?').run(state,task);
-  }
-  function associate(device,dir,project){sql('INSERT OR REPLACE INTO workspaces VALUES(?,?,?,?)').run(device,dir,project,Date.now())}
-  function confirmed(target,q,a){return !!sql('SELECT 1 FROM answers a JOIN turns t ON t.task=a.task JOIN sessions s ON t.sid=s.sid WHERE a.digest=? AND t.question=? AND s.device=? AND s.dir=? AND s.project=? LIMIT 1').get(hash(a.trim()),q.slice(0,3000),target.device,target.dir,target.project)}
-  function lastConfig(sid){
-    const row=sql("SELECT task,model,preference,effort FROM turns WHERE sid=? AND state='done' ORDER BY created DESC LIMIT 1").get(sid);
-    return row?{taskId:row.task,model:row.model,preference:row.preference??row.model,reasoningEffort:row.effort??null}:null;
-  }
-  function start(sid,target,question,model,{preference=model,reasoningEffort=null}={}){return transaction(()=>{
-    const {device,project,dir}=target,old=binding(sid);
-    if(old&&(old.device!==device||old.project!==project||old.dir!==dir))throw Error('binding_conflict');
-    if(reconcile(sid))throw Error('still_running');
-    const task=randomUUID(),now=Date.now();
-    sql('INSERT OR REPLACE INTO sessions VALUES(?,?,?,?,?)').run(sid,device,project,dir,now);
-    sql("INSERT INTO turns(task,sid,model,question,state,created,effort,preference) VALUES(?,?,?,?,'pending',?,?,?)").run(task,sid,model,question.slice(0,3000),now,reasoningEffort,preference);
-    return task;
-  })}
-  function history(sid,limit=4){
-    const items=[];
-    for(const row of sql("SELECT task,question FROM turns WHERE sid=? AND state='done' ORDER BY created DESC LIMIT ?").all(sid,Math.max(1,Math.min(12,limit)))){
-      if(!existsSync(resultPath(row.task)))continue;
-      items.unshift({question:row.question,answer:readFileSync(resultPath(row.task),'utf8').slice(0,4000)});
+  return stores.get(dir);
+}
+
+async function openStore(dir) {
+  const Database = process.versions.bun
+    ? (await import('bun:sqlite')).Database
+    : (await import('node:sqlite')).DatabaseSync;
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const db = new Database(join(dir, 'sessions-v2.sqlite'));
+  db.exec(`
+    PRAGMA busy_timeout=3000;
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS active_tasks(
+      sid TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL,
+      model TEXT,
+      effort TEXT,
+      call_ids TEXT NOT NULL DEFAULT '[]',
+      cursor INTEGER NOT NULL DEFAULT 0,
+      created INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS last_results(
+      sid TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL,
+      answer TEXT NOT NULL,
+      updated INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS effort_overrides(
+      sid TEXT PRIMARY KEY,
+      effort TEXT NOT NULL,
+      updated INTEGER NOT NULL
+    );
+  `);
+
+  const getActive = sid => {
+    const row = db.prepare('SELECT * FROM active_tasks WHERE sid=?').get(sid);
+    if (!row) return null;
+    if (Date.now() - row.created > 86400000) {
+      db.prepare('DELETE FROM active_tasks WHERE sid=?').run(sid);
+      return null;
     }
-    return items;
-  }
-  const pendingInfo=sid=>sql("SELECT task,model,preference,effort,question,created FROM turns WHERE sid=? AND state='pending' ORDER BY created DESC LIMIT 1").get(sid);
-  const lastDone=sid=>sql("SELECT task,model,preference,effort,question,created FROM turns WHERE sid=? AND state='done' ORDER BY created DESC LIMIT 1").get(sid);
-  const getEffortOverride=sid=>sql('SELECT effort FROM session_overrides WHERE sid=?').get(sid)?.effort??null;
-  function setEffortOverride(sid,effort){
-    if(effort)sql('INSERT OR REPLACE INTO session_overrides VALUES(?,?,?)').run(sid,effort,Date.now());
-    else sql('DELETE FROM session_overrides WHERE sid=?').run(sid);
-  }
-  function cancelPending(sid){
-    const row=sql("SELECT task FROM turns WHERE sid=? AND state='pending' ORDER BY created DESC LIMIT 1").get(sid);
-    if(!row)return null;
-    sql("UPDATE turns SET state='cancelled' WHERE task=?").run(row.task);
-    return row.task;
-  }
-  return {binding,start,finish,reconcile,history,associate,confirmed,lastConfig,pendingInfo,lastDone,getEffortOverride,setEffortOverride,cancelPending};
+    return { ...row, callIds: JSON.parse(row.call_ids || '[]') };
+  };
+
+  return {
+    getActive,
+    setActive(sid, taskId, model, effort) {
+      db.prepare("INSERT OR REPLACE INTO active_tasks(sid, task_id, model, effort, call_ids, cursor, created) VALUES(?,?,?,?,'[]',0,?)")
+        .run(sid, taskId, model ?? null, effort ?? null, Date.now());
+    },
+    addCallId(sid, callId) {
+      const cur = getActive(sid);
+      if (!cur) return;
+      if (!cur.callIds.includes(callId)) {
+        cur.callIds.push(callId);
+        db.prepare('UPDATE active_tasks SET call_ids=? WHERE sid=?').run(JSON.stringify(cur.callIds.slice(-64)), sid);
+      }
+    },
+    setCursor(sid, cursor) {
+      db.prepare('UPDATE active_tasks SET cursor=? WHERE sid=?').run(cursor, sid);
+    },
+    clearActive(sid, taskId) {
+      if (taskId) db.prepare('DELETE FROM active_tasks WHERE sid=? AND task_id=?').run(sid, taskId);
+      else db.prepare('DELETE FROM active_tasks WHERE sid=?').run(sid);
+    },
+    saveResult(sid, taskId, answer) {
+      db.prepare('INSERT OR REPLACE INTO last_results(sid, task_id, answer, updated) VALUES(?,?,?,?)').run(sid, taskId, answer, Date.now());
+      db.prepare('DELETE FROM active_tasks WHERE sid=? AND task_id=?').run(sid, taskId);
+    },
+    getLastResult(sid) {
+      return db.prepare('SELECT task_id AS taskId, answer, updated FROM last_results WHERE sid=?').get(sid) ?? null;
+    },
+    getEffort(sid) {
+      return db.prepare('SELECT effort FROM effort_overrides WHERE sid=?').get(sid)?.effort ?? null;
+    },
+    setEffort(sid, effort) {
+      if (effort) db.prepare('INSERT OR REPLACE INTO effort_overrides VALUES(?,?,?)').run(sid, effort, Date.now());
+      else db.prepare('DELETE FROM effort_overrides WHERE sid=?').run(sid);
+    }
+  };
 }
-export function identify(req,body,namespace){
-  const pairs=['x-opencode-session','x-session-id','x-session-affinity','session_id','session-id','x-session-key','x-conversation-id','conversation_id','x-codex-session-id','x-client-request-id','x-dot-session-id'].map(k=>[k,req.headers.get(k)]);
-  pairs.push(['metadata.session_id',body.metadata?.session_id],['metadata.conversation_id',body.metadata?.conversation_id],['prompt_cache_key',body.prompt_cache_key]);
-  const entry=pairs.find(([,v])=>typeof v==='string'&&v.trim()&&v.length<=512);
-  const client=req.headers.get('x-dot-client')||req.headers.get('x-client-name')||req.headers.get('user-agent')||'unknown';
-  return entry?{sid:hash([namespace,client,...entry]),source:entry[0]}:{sid:randomUUID(),source:null};
+
+export function identifySession(req, body, namespace) {
+  const headerKeys = [
+    'x-opencode-session', 'x-session-id', 'x-session-affinity',
+    'session_id', 'session-id', 'x-session-key', 'x-conversation-id',
+    'conversation_id', 'x-codex-session-id', 'x-client-request-id', 'x-dot-session-id'
+  ];
+  const pairs = headerKeys.map(k => [k, req.headers.get(k)]);
+  pairs.push(
+    ['metadata.session_id', body.metadata?.session_id],
+    ['metadata.conversation_id', body.metadata?.conversation_id],
+    ['prompt_cache_key', body.prompt_cache_key]
+  );
+  const hit = pairs.find(([, v]) => typeof v === 'string' && v.trim() && v.length <= 512);
+  const client = req.headers.get('x-dot-client') || req.headers.get('x-client-name') || req.headers.get('user-agent') || 'unknown';
+  return hit
+    ? { sid: sha256([namespace, client, hit[0], hit[1].trim()]), source: hit[0] }
+    : { sid: randomUUID(), source: null };
 }

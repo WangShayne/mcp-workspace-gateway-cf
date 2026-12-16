@@ -1,11 +1,20 @@
 {
-  "name":"magpie-dot-bridge",
-  "version":"0.6.2",
-  "type":"module",
-  "private":true,
-  "main":"./index.mjs",
-  "description":"Dot Bridge · 通过轻量网关连接 Dot，支持客户端原生工具调用及结果回传。",
-  "keywords":["magpie","opencode-plugin"],
-  "magpie":{"name":"Dot Bridge","maxConcurrency":2,"summary":{"zh":"通过 Magpie 会话连接 Dot，转发客户端原生工具；文件、命令和插件由本地 Agent 按自身权限执行。","en":"Bridge Dot to client-native tools; the requesting agent executes files, commands and plugins under its own permissions."}},
-  "scripts":{"build":"bun build.mjs"}
+  "name": "magpie-dot-bridge",
+  "version": "2.0.0",
+  "type": "module",
+  "private": true,
+  "main": "./index.mjs",
+  "description": "Dot Bridge v2 · 极简单人版 Magpie 供应商插件，将 ChatGPT Dot 桥接为本地 Agent 的模型供应商。",
+  "keywords": ["magpie", "opencode-plugin"],
+  "magpie": {
+    "name": "Dot Bridge",
+    "maxConcurrency": 4,
+    "summary": {
+      "zh": "单人极简桥接：将 ChatGPT Dot 转为 Magpie 供应商，支持 Codex/DSH/OpenCode 原生工具回调。",
+      "en": "Minimal single-user bridge turning ChatGPT Dot into a Magpie model provider with native Agent tool callbacks."
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs"
+  }
 }

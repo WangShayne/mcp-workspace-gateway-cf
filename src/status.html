@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dot Bridge · 单人极简网关</title>
+<style>
+  :root{color-scheme:light dark;--bg:#0b1120;--card:#111827;--card2:#1e293b;--text:#f1f5f9;--muted:#94a3b8;--line:#263248;--accent:#6366f1;--ok:#10b981;--warn:#f59e0b;--bad:#ef4444;font:14px/1.55 system-ui,-apple-system,'Microsoft YaHei',sans-serif}
+  @media(prefers-color-scheme:light){:root{--bg:#f4f6fb;--card:#fff;--card2:#f8fafc;--text:#0f172a;--muted:#64748b;--line:#e2e8f0}}
+  *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}
+  main{max-width:920px;margin:0 auto;padding:28px 18px 48px}
+  h1,h2,p{margin:0}h1{font-size:20px}h2{font-size:15px;margin-bottom:10px}
+  .muted{color:var(--muted);font-size:12.5px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:16px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+  .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:16px}
+  @media(max-width:640px){.grid{grid-template-columns:1fr}}
+  .kpi{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+  .kpi strong{display:block;font-size:22px;margin-top:4px}
+  .pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:600;border:1px solid var(--line);background:var(--card2)}
+  .pill.ok{color:var(--ok);border-color:var(--ok)}.pill.warn{color:var(--warn);border-color:var(--warn)}.pill.bad{color:var(--bad);border-color:var(--bad)}
+  button,input{font:inherit;color:inherit;background:var(--card2);border:1px solid var(--line);border-radius:9px;padding:8px 13px}
+  button{cursor:pointer;font-weight:600;font-size:13px}button.primary{background:var(--accent);color:#fff;border-color:transparent}
+  button.danger{color:var(--bad);border-color:var(--bad);background:transparent}
+  code{font:12.5px ui-monospace,Consolas,monospace;background:var(--card2);padding:2px 6px;border-radius:6px;word-break:break-all}
+  pre{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:12px;white-space:pre-wrap;font-size:12.5px;margin:10px 0 0;color:var(--text)}
+  table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:8px 10px 8px 0;border-bottom:1px solid var(--line)}th{color:var(--muted);font-size:12px}
+  .gate{max-width:380px;margin:14vh auto;padding:28px}.gate input,.gate button{width:100%;margin-top:12px}
+  [hidden]{display:none!important}
+  #toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#0f172a;color:#fff;padding:8px 16px;border-radius:10px;font-size:13px}
+</style>
+</head>
+<body>
+<main>
+  <form id="login" class="card gate" hidden>
+    <h1>Dot Bridge 状态台</h1>
+    <p class="muted" style="margin-top:6px">单人极简版 · 输入 Cloudflare 配置的 ACCESS_KEY 查看实时状态</p>
+    <input id="pass" type="password" placeholder="输入 ACCESS_KEY" autocomplete="off" required>
+    <p id="err" class="muted" style="color:var(--bad);margin-top:8px"></p>
+    <button class="primary">进入</button>
+  </form>
+
+  <section id="app" hidden>
+    <div class="row" style="margin-bottom:18px">
+      <div>
+        <h1>Dot Bridge · 单人极简网关 <span id="ver" class="pill"></span></h1>
+        <p class="muted" id="stamp">连接中…</p>
+      </div>
+      <div class="row">
+        <button id="refresh">刷新</button>
+        <button id="clearTasks" class="danger">清理挂起任务</button>
+        <button id="resetDot" class="danger">重置 Dot 授权</button>
+        <button id="logout">退出</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="kpi"><span class="muted">ChatGPT OAuth</span><strong id="kOauth">—</strong></div>
+      <div class="kpi"><span class="muted">work.ready 订阅</span><strong id="kSubs">—</strong></div>
+      <div class="kpi"><span class="muted">最近 Webhook 投递</span><strong id="kEvent">—</strong></div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <h2>快速接入信息（仅需 1 个 ACCESS_KEY）</h2>
+        <button id="copyPrompt" class="primary">复制给 Dot 的监听指令</button>
+      </div>
+      <p style="margin:8px 0">ChatGPT MCP 地址：<code id="mcpUrl"></code> <button id="copyUrl" style="padding:4px 9px;font-size:12px">复制</button></p>
+      <p class="muted">Magpie 登录连接串格式：<code><span id="magpieHint"></span> | 你的ACCESS_KEY</code></p>
+      <pre id="dotPrompt"></pre>
+    </div>
+
+    <div class="card">
+      <h2>最近任务队列</h2>
+      <div id="tasksBox"></div>
+    </div>
+
+    <div class="card">
+      <h2>最近 MCP 调用（实时内存日志）</h2>
+      <div id="callsBox"></div>
+    </div>
+  </section>
+</main>
+<div id="toast" hidden></div>
+<script>
+const $=id=>document.getElementById(id);
+const DOT_PROMPT=`请先调用 gateway_status 确认连接正常，再为本连接订阅一次 work.ready 事件。
+之后每当收到 work.ready 通知时，按以下流程处理本地 Agent 任务：
+1. 调用 get_pending_tasks 查看待办，然后用 claim_task(taskId) 领取任务，读取 prompt、history、clientInstructions 和 localTools。
+2. 如需读写本地文件、运行本地终端或调用本地插件，使用 call_local_tool 传入 localTools 中原样的 local_agent__* 名称与参数（不要用云端沙箱代替本机）；若返回尚未完成，再用 get_local_tool_result(taskId, callId) 继续等待。
+3. 完成后用 complete_task(taskId, text) 提交最终回答。`;
+$('dotPrompt').textContent=DOT_PROMPT;
+
+function toast(msg){$('toast').textContent=msg;$('toast').hidden=false;clearTimeout(window._t);window._t=setTimeout(()=>$('toast').hidden=true,2600)}
+function fmt(t){return t?new Date(t).toLocaleString('zh-CN',{hour12:false}):'—'}
+async function api(path,method='GET',body){
+  const r=await fetch('/console/'+path,{method,cache:'no-store',...(body?{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});
+  if(r.status===401){$('app').hidden=true;$('login').hidden=false;throw Error('unauth')}
+  if(!r.ok){const j=await r.json().catch(()=>null);throw Error(j?.error||('HTTP '+r.status))}
+  return r.status===204?null:r.json();
+}
+function renderTable(host,cols,rows,empty){
+  host.replaceChildren();
+  if(!rows.length){const p=document.createElement('p');p.className='muted';p.textContent=empty;host.append(p);return}
+  const t=document.createElement('table'),th=t.createTHead().insertRow();
+  for(const c of cols){const e=document.createElement('th');e.textContent=c;th.append(e)}
+  const tb=t.createTBody();
+  for(const r of rows){const tr=tb.insertRow();for(const v of r){const td=tr.insertCell();if(v instanceof Node)td.append(v);else td.textContent=v}}
+  host.append(t);
+}
+function pill(text,cls=''){const s=document.createElement('span');s.className='pill'+(cls?' '+cls:'');s.textContent=text;return s}
+
+async function refresh(){
+  try{
+    const d=await api('status');
+    $('login').hidden=true;$('app').hidden=false;
+    $('ver').textContent='v'+d.version;
+    $('stamp').textContent='更新于 '+fmt(Date.now());
+    $('mcpUrl').textContent=d.mcpUrl;
+    $('magpieHint').textContent=d.origin;
+    $('kOauth').textContent=d.oauthAccess>0?'已授权 ('+d.oauthAccess+')':'未授权';
+    $('kSubs').textContent=d.subscriptions.length?'已订阅 ('+d.subscriptions.length+')':'未订阅';
+    const ev=d.lastEvent;
+    $('kEvent').textContent=!ev?'尚无记录':ev.error?(ev.kind+': '+ev.error):(ev.kind+' HTTP '+ev.status+' ('+ev.ms+'ms)');
+
+    const stMap={ready:['待领取','warn'],running:['执行中','ok'],done:['已完成','ok'],cancelled:['已取消','']};
+    renderTable($('tasksBox'),['时间','任务 ID','模型 / 强度','状态'],d.tasks.map(x=>{
+      const [lbl,cls]=stMap[x.status]||[x.status,''];
+      return [fmt(x.created),x.id.slice(0,8),`${x.model||'auto'}${x.effort?' / '+x.effort:''}`,pill(lbl,cls)];
+    }),'暂无任务');
+
+    renderTable($('callsBox'),['时间','方法 / 工具','协议','状态','耗时'],d.recentCalls.map(c=>[
+      fmt(c.at),c.tool||c.method,c.mode,pill(c.error||String(c.status),!c.error&&c.status<400?'ok':'bad'),(c.ms??0)+' ms'
+    ]),'暂无 MCP 调用记录');
+  }catch(e){if(e.message!=='unauth')toast(e.message)}
+}
+
+$('login').onsubmit=async e=>{
+  e.preventDefault();$('err').textContent='';
+  const password=$('pass').value;$('pass').value='';
+  try{await api('login','POST',{password});await refresh()}catch(err){$('err').textContent=err.message}
+};
+$('logout').onclick=async()=>{await api('logout','POST').catch(()=>{});$('app').hidden=true;$('login').hidden=false};
+$('refresh').onclick=refresh;
+$('clearTasks').onclick=async()=>{if(!confirm('取消所有待领取和执行中的挂起任务？'))return;await api('clear-tasks','POST');toast('已清理挂起任务');refresh()};
+$('resetDot').onclick=async()=>{if(!confirm('清空当前 OAuth 凭据与 work.ready 订阅？（需在 ChatGPT 重新连接）'))return;await api('reset-dot','POST');toast('已重置 Dot 授权');refresh()};
+$('copyUrl').onclick=async()=>{await navigator.clipboard.writeText($('mcpUrl').textContent);toast('已复制 MCP 地址')};
+$('copyPrompt').onclick=async()=>{await navigator.clipboard.writeText(DOT_PROMPT);toast('已复制给 Dot 的监听指令')};
+
+refresh();
+setInterval(()=>{if(!$('app').hidden&&!document.hidden)refresh()},8000);
+</script>
+</body>
+</html>
