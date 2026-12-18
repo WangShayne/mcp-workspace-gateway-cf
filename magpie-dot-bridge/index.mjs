@@ -464,11 +464,22 @@ async function handle(input, init, auth) {
     if (!active || !lastMsg?.tool_call_id) {
       return errorJson('工具结果无法关联到当前会话的待执行任务（请检查客户端会话 ID）。', 409);
     }
+    // Collect all trailing tool messages so parallel tool_calls results submit in one batch
+    const trailingToolResults = [];
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      const m = body.messages[i];
+      if (m?.role === 'tool' && typeof m.tool_call_id === 'string' && !/^call_keepalive_[a-f0-9]{32}$/.test(m.tool_call_id)) {
+        trailingToolResults.unshift({ callId: m.tool_call_id, content: m.content ?? '' });
+      } else {
+        break;
+      }
+    }
     const submitRes = await gwFetch(cred, `/api/tasks/${active.task_id}/tool-result`, {
       method: 'POST',
       body: {
         callId: lastMsg.tool_call_id,
         content: lastMsg.content ?? '',
+        results: trailingToolResults,
         ...(aliasedTools.length ? { tools: aliasedTools, toolNameMap, executionContext } : {})
       },
       signal: req.signal
@@ -540,7 +551,7 @@ async function handle(input, init, auth) {
       while (!signal.aborted) {
         let poll;
         try {
-          poll = await gwFetch(cred, `/api/tasks/${taskId}/poll?cursor=${cursor}&wait=25000`, { timeoutMs: 35000, signal });
+          poll = await gwFetch(cred, `/api/tasks/${taskId}/poll?cursor=${cursor}&wait=25000&multi=1`, { timeoutMs: 35000, signal });
         } catch {
           if (signal.aborted) return;
           await wait(1500, undefined, { signal }).catch(() => {});
@@ -567,14 +578,17 @@ async function handle(input, init, auth) {
           }
         }
 
-        if (ev.type === 'tool_call' && ev.toolCall) {
-          if (source) store.addCallId(sid, ev.toolCall.id);
+        if (ev.type === 'tool_call' && (Array.isArray(ev.toolCalls) ? ev.toolCalls.length : ev.toolCall)) {
+          const list = Array.isArray(ev.toolCalls) && ev.toolCalls.length ? ev.toolCalls : [ev.toolCall];
+          if (source) {
+            for (const tc of list) store.addCallId(sid, tc.id);
+          }
           return {
-            toolCall: {
-              id: ev.toolCall.id,
+            toolCalls: list.map(tc => ({
+              id: tc.id,
               type: 'function',
-              function: { name: ev.toolCall.name, arguments: ev.toolCall.arguments }
-            }
+              function: { name: tc.name, arguments: tc.arguments }
+            }))
           };
         }
 
@@ -596,7 +610,7 @@ async function handle(input, init, auth) {
         // L4 keepalive tool call for long waits
         if (callerTools.length && kaMs > 0 && !rt.toolKeepaliveDisabled && Date.now() - sliceStart >= kaMs) {
           const ka = keepaliveToolCall(callerTools, rt.keepaliveSeq + 1, Date.now() - rt.startedAt);
-          if (ka) { rt.keepaliveSeq++; return { toolCall: ka }; }
+          if (ka) { rt.keepaliveSeq++; return { toolCalls: [ka] }; }
         }
 
         if (Date.now() - lastThinkAt >= 45000) {
@@ -618,14 +632,15 @@ async function handle(input, init, auth) {
   if (!body.stream) {
     let content = '';
     const outcome = await runLoop(s => { content += s; }, () => {}, () => {});
-    const completionText = outcome?.toolCall ? JSON.stringify(outcome.toolCall.function ?? outcome.toolCall) : content;
+    const tcs = outcome?.toolCalls ?? (outcome?.toolCall ? [outcome.toolCall] : null);
+    const completionText = tcs?.length ? JSON.stringify(tcs.map(tc => tc.function ?? tc)) : content;
     return Response.json({
       ...meta,
       object: 'chat.completion',
       choices: [{
         index: 0,
-        message: { role: 'assistant', content: content || null, ...(outcome?.toolCall ? { tool_calls: [outcome.toolCall] } : {}) },
-        finish_reason: outcome?.toolCall ? 'tool_calls' : 'stop'
+        message: { role: 'assistant', content: content || null, ...(tcs?.length ? { tool_calls: tcs } : {}) },
+        finish_reason: tcs?.length ? 'tool_calls' : 'stop'
       }],
       usage: usageFor(promptTokens, completionText)
     });
@@ -643,9 +658,12 @@ async function handle(input, init, auth) {
         () => send(': waiting\n\n'),
         reasoning => chunk({ reasoning_content: reasoning })
       ).then(outcome => {
-        if (outcome?.toolCall) chunk({ tool_calls: [{ index: 0, ...outcome.toolCall }] });
-        chunk({}, outcome?.toolCall ? 'tool_calls' : 'stop');
-        const completionText = outcome?.toolCall ? JSON.stringify(outcome.toolCall.function ?? outcome.toolCall) : streamedOutput;
+        const tcs = outcome?.toolCalls ?? (outcome?.toolCall ? [outcome.toolCall] : null);
+        if (tcs?.length) {
+          tcs.forEach((tc, idx) => chunk({ tool_calls: [{ index: idx, ...tc }] }));
+        }
+        chunk({}, tcs?.length ? 'tool_calls' : 'stop');
+        const completionText = tcs?.length ? JSON.stringify(tcs.map(tc => tc.function ?? tc)) : streamedOutput;
         send('data: ' + JSON.stringify({ ...meta, object: 'chat.completion.chunk', choices: [], usage: usageFor(promptTokens, completionText) }) + '\n\n');
         send('data: [DONE]\n\n');
         try { ctrl.close(); } catch {}

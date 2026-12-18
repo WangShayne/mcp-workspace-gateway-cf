@@ -110,17 +110,18 @@
 <script>
 const $=id=>document.getElementById(id);
 const DOT_PROMPT=`请先调用 gateway_status 确认连接正常，再为本连接订阅一次 work.ready 事件。
-之后每当收到 work.ready 通知时，按以下流程处理本地 Agent 任务：
-1. 先调用 get_pending_tasks 查看待办和 executionConfig（目标模型、推理强度及 configChanged），再由主线程调用 claim_task(taskId) 领取任务。
+之后每当收到 work.ready 通知时，按以下极简高速流程处理本地 Agent 任务：
+1. 直接使用通知中的 taskId 调用 claim_task(taskId) 领取任务（无需先调用 get_pending_tasks；仅在没有 taskId 时才用 get_pending_tasks 兜底）。
 2. 模型与子代理路由：
-   - 若目标模型为 auto：由当前主线程直接处理并交付。
-   - 若目标模型非 auto：由主线程担任 MCP 代理（负责 call_local_tool / get_local_tool_result / report_progress / complete_task，避免新建零历史子代理看不到 MCP 工具），同时并行创建 2 个全新的、不继承主线程历史且不跨会话复用的独立子代理——子任务 1 原生指定目标 model 与 reasoning_effort 执行核心任务（完整传递 prompt、history、clientInstructions 与本地工具结果），子任务 2 用 gpt-6-luna / low（仅在提示词要求其不调用任何工具，无需平台参数禁用）生成 ≤60 字核对清单（仅内部参考，不混入正文）；创建后调用 report_progress 上报 DOT_EXEC_RECEIPT 回执，最后由主线程原样交付子任务 1 的结果。若账号不支持该模型/强度，请如实返回原错，严禁静默降级。
-3. 本地工具回调：如需读写本机文件、运行命令或调用插件，使用 call_local_tool 传入 localTools 中原样的 local_agent__* 名称与参数（不要用云端沙箱代替本机）；若超时未完，再用 get_local_tool_result(taskId, callId) 继续等待。
-4. 完成后调用 complete_task(taskId, text) 提交最终回答。`;
+   - 若目标模型为 auto：由当前主线程直接处理并调用 complete_task 交付，无需创建子代理，无需调用 report_progress。
+   - 若目标模型非 auto：由主线程担任 MCP 代理（负责 call_local_tool / get_local_tool_result / complete_task，无需调用 report_progress 发回执），仅创建 1 个全新的零历史子代理并原生指定目标 model 与 reasoning_effort 执行核心任务（完整传递 prompt、history、clientInstructions、cwdHint 与本地工具结果）；完成后由主线程立即原样交付结果。若账号不支持该模型/强度，请如实通过 complete_task 返回 "DOT_EXEC_BLOCKED|<原错>"，严禁静默降级。
+3. 本地工具回调：如需读写本机文件、运行命令或调用插件，由主线程调用 call_local_tool 传入 localTools 中原样的 local_agent__* 名称与参数（不要用云端沙箱代替本机；支持使用不同 requestId 并发调用多个独立工具提速）；若超时未完，再用 get_local_tool_result(taskId, callId) 继续等待。
+4. 完成后立即调用 complete_task(taskId, text) 提交最终回答。`;
 $('dotPrompt').textContent=DOT_PROMPT;
 
 function toast(msg){$('toast').textContent=msg;$('toast').hidden=false;clearTimeout(window._t);window._t=setTimeout(()=>$('toast').hidden=true,2600)}
 function fmt(t){return t?new Date(t).toLocaleString('zh-CN',{hour12:false}):'—'}
+function fmtDur(ms){if(!Number.isFinite(ms)||ms<0)return '—';return ms<1000?(Math.round(ms)+' ms'):(ms<60000?((ms/1000).toFixed(1)+' s'):(Math.floor(ms/60000)+'m '+Math.round((ms%60000)/1000)+'s'))}
 async function api(path,method='GET',body){
   const r=await fetch('/console/'+path,{method,cache:'no-store',...(body?{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});
   if(r.status===401){$('app').hidden=true;$('login').hidden=false;throw Error('unauth')}
@@ -157,9 +158,13 @@ async function refresh(){
     $('kEvent').textContent=!ev?'尚无记录':ev.error?(ev.kind+': '+ev.error):(ev.kind+' HTTP '+ev.status+' ('+ev.ms+'ms)');
 
     const stMap={ready:['待领取','warn'],running:['执行中','ok'],done:['已完成','ok'],cancelled:['已取消','']};
-    renderTable($('tasksBox'),['时间','任务 ID','模型 / 强度','状态'],d.tasks.map(x=>{
+    const nowMs=Date.now();
+    renderTable($('tasksBox'),['时间','任务 ID','模型 / 强度','状态','等待领取','执行耗时','总耗时'],d.tasks.map(x=>{
       const [lbl,cls]=stMap[x.status]||[x.status,''];
-      return [fmt(x.created),x.id.slice(0,8),`${x.model||'auto'}${x.effort?' / '+x.effort:''}`,pill(lbl,cls)];
+      const claimWait=x.claimed_at?(x.claimed_at-x.created):(x.status==='ready'?(nowMs-x.created):null);
+      const execDur=x.claimed_at?((x.done_at||(x.status==='running'?nowMs:x.updated))-x.claimed_at):null;
+      const totalDur=x.done_at?(x.done_at-x.created):(x.status==='ready'||x.status==='running'?(nowMs-x.created):(x.updated-x.created));
+      return [fmt(x.created),x.id.slice(0,8),`${x.model||'auto'}${x.effort?' / '+x.effort:''}`,pill(lbl,cls),fmtDur(claimWait),fmtDur(execDur),fmtDur(totalDur)];
     }),'暂无任务');
 
     renderTable($('callsBox'),['时间','方法 / 工具','协议','状态','耗时'],d.recentCalls.map(c=>[

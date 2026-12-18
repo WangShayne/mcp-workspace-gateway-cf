@@ -19,7 +19,7 @@ const SCOPES = ['workspace:read', 'workspace:write'];
 const EVENT_NAME = 'work.ready';
 const EVENT_DEF = {
   name: EVENT_NAME,
-  description: 'New local Agent task ready to be claimed via claim_task(taskId).',
+  description: 'New local Agent task ready. Immediately call claim_task(taskId) using payload.taskId (no need to call get_pending_tasks first).',
   delivery: ['webhook'],
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   payloadSchema: { type: 'object', properties: { taskId: { type: 'string' } }, required: ['taskId'], additionalProperties: false }
@@ -128,13 +128,16 @@ export class WorkspaceGatewayDO extends DurableObject {
       CREATE TABLE IF NOT EXISTS v2_oauth(id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS v2_subs(id TEXT PRIMARY KEY, dest TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS v2_outbox(id TEXT PRIMARY KEY, sub TEXT NOT NULL, task TEXT NOT NULL, created INTEGER NOT NULL, due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, UNIQUE(sub, task));
-      CREATE TABLE IF NOT EXISTS v2_tasks(id TEXT PRIMARY KEY, session_id TEXT, status TEXT NOT NULL, claimant TEXT, model TEXT, effort TEXT, payload TEXT NOT NULL, result TEXT, error TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS v2_tasks(id TEXT PRIMARY KEY, session_id TEXT, status TEXT NOT NULL, claimant TEXT, model TEXT, effort TEXT, payload TEXT NOT NULL, result TEXT, error TEXT, created INTEGER NOT NULL, claimed_at INTEGER, done_at INTEGER, updated INTEGER NOT NULL, expires INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS v2_tasks_status ON v2_tasks(status, created);
       CREATE TABLE IF NOT EXISTS v2_calls(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL, alias TEXT NOT NULL, actual_name TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL, UNIQUE(task_id, request_id));
       CREATE INDEX IF NOT EXISTS v2_calls_task ON v2_calls(task_id, created);
       CREATE TABLE IF NOT EXISTS v2_progress(seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, text TEXT NOT NULL, created INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS v2_progress_task ON v2_progress(task_id, seq);
     `);
+    for (const col of ['claimed_at INTEGER', 'done_at INTEGER']) {
+      try { this.db.exec(`ALTER TABLE v2_tasks ADD COLUMN ${col}`); } catch {}
+    }
     this.taskWaiters = new Map();
     this.toolWaiters = new Map();
     this.recentCalls = [];
@@ -460,22 +463,18 @@ export class WorkspaceGatewayDO extends DurableObject {
         : null;
       const configChanged = !!prev && ((prev.model || 'auto') !== model || (prev.effort || null) !== effort);
       const effortSpec = effort ? `reasoning_effort="${effort}"` : '默认推理强度';
-      const effortLabel = effort ?? 'default';
       const claimRule = model === 'auto'
-        ? '目标模型为 auto：由当前主线程直接执行 claim_task、按需 call_local_tool 与 complete_task，无需创建子代理。'
-        : `【模型与推理强度子代理执行规则】目标配置：model="${model}"，${effortSpec}。${configChanged ? `（本会话已从 ${prev.model || 'auto'}/${prev.effort || '默认'} 切换配置，严禁复用旧子代理，须新建零历史子代理并交接 history。）` : ''}
-1. 主线程仅作 MCP 代理与调度层：负责 claim_task、call_local_tool / get_local_tool_result、report_progress 与 complete_task（避免零历史子代理看不到 MCP 工具），不要用主线程默认模型代答。
-2. 并行创建 2 个全新的、不继承主线程历史且不跨会话复用的独立子代理：
-   - 子任务 1（核心执行者）：原生指定 model="${model}"${effort ? `、reasoning_effort="${effort}"` : ''}，完整传递 prompt、history、clientInstructions、cwdHint 与 localTools；若需操作本机，由子任务 1 给出精确的 local_agent__* 工具名和参数，主线程通过 call_local_tool 执行后把真实结果回传给子任务 1 继续。
-   - 子任务 2（轻量核对清单）：原生指定 model="gpt-6-luna"、reasoning_effort="low"，在提示词中告知其不调用任何工具，仅独立列出 ≤60 字的 3 条边界/格式核对项供主线程交付前快速复核（严禁混入最终回答）。
-3. 创建成功后先调用 report_progress(taskId, "DOT_EXEC_RECEIPT|model=${model}|effort=${effortLabel}|subagent=fresh_zero_history") 汇报已生效配置；若当前账号不支持该模型或推理强度导致创建失败，请如实通过 complete_task 返回 "DOT_EXEC_BLOCKED|<原始错误>"，不要静默降级为其他模型。
-4. 完成后由主线程通过 complete_task(taskId, text) 原样交付子任务 1 的最终回答（不要混入子任务 2 清单）。`;
+        ? '目标模型为 auto：由当前主线程直接处理并调用 complete_task 交付，无需创建子代理，无需额外调用 report_progress。'
+        : `【单子代理路由】目标：model="${model}"，${effortSpec}。${configChanged ? `（配置已从 ${prev.model || 'auto'}/${prev.effort || '默认'} 切换，严禁复用旧子代理，须新建零历史子代理并交接 history。）` : ''}
+1. 主线程仅作 MCP 代理（负责 claim_task、call_local_tool / get_local_tool_result 与 complete_task），不要用默认模型代答，也无需调用 report_progress 发送回执。
+2. 仅创建 1 个全新零历史子代理，原生指定 model="${model}"${effort ? `、reasoning_effort="${effort}"` : ''}，完整传入 prompt、history、clientInstructions、cwdHint 与 localTools；如需操作本机，子代理可一次给出一个或多个精确的 local_agent__* 工具名和参数，主线程通过 call_local_tool 并发执行后将真实结果回传。若账号不支持该模型/强度导致创建失败，请如实通过 complete_task 返回 "DOT_EXEC_BLOCKED|<原始错误>"，勿静默降级。
+3. 完成后主线程立即调用 complete_task(taskId, text) 原样交付子代理的最终回答。`;
       return {
         model,
         reasoningEffort: effort,
         configChanged,
         ...(configChanged ? { previousModel: prev.model || 'auto', previousReasoningEffort: prev.effort || null } : {}),
-        strategy: model === 'auto' ? 'main_thread' : 'dual_zero_history_subagent_with_mcp_proxy',
+        strategy: model === 'auto' ? 'main_thread' : 'single_zero_history_subagent_with_mcp_proxy',
         claimRule
       };
     };
@@ -483,7 +482,7 @@ export class WorkspaceGatewayDO extends DurableObject {
     // Tool 2: get_pending_tasks
     server.registerTool('get_pending_tasks', {
       title: 'Get Pending Tasks',
-      description: 'List unclaimed tasks waiting for Dot, including requested model/reasoningEffort executionConfig. Call claim_task(taskId) to start processing.',
+      description: 'Fallback only: list unclaimed tasks when taskId is unknown. When work.ready already provides taskId, call claim_task(taskId) directly.',
       inputSchema: z.strictObject({}),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
       _meta: secMeta
@@ -504,14 +503,14 @@ export class WorkspaceGatewayDO extends DurableObject {
       });
       return mcpResult({
         tasks,
-        instruction: 'Read executionConfig before claiming. For model="auto", handle directly in the main thread. For a specific model/effort, claim_task in the main thread (acting as MCP proxy) and spawn parallel fresh zero-history subagents per executionConfig.claimRule so the requested model and reasoning_effort take effect.'
+        instruction: 'Call claim_task(taskId) directly (skip get_pending_tasks whenever work.ready already gives taskId).'
       });
     });
 
     // Tool 3: claim_task
     server.registerTool('claim_task', {
       title: 'Claim Task',
-      description: 'Claim a pending task and retrieve its user prompt, conversation history, executionConfig (model/reasoningEffort/subagent rule), client instructions, and available local Agent tools.',
+      description: 'Claim a pending task directly using taskId from work.ready and retrieve prompt, history, executionConfig, client instructions, and localTools.',
       inputSchema: z.strictObject({ taskId: z.string().uuid() }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       _meta: secMeta
@@ -525,7 +524,8 @@ export class WorkspaceGatewayDO extends DurableObject {
           if (row.claimant && tid && row.claimant !== tid) throw Error('该任务已被另一线程领取');
           return row;
         }
-        db.prepare("UPDATE v2_tasks SET status='running', claimant=?, updated=? WHERE id=?").run(tid, Date.now(), taskId);
+        const now = Date.now();
+        db.prepare("UPDATE v2_tasks SET status='running', claimant=?, claimed_at=COALESCE(claimed_at, ?), updated=? WHERE id=?").run(tid, now, now, taskId);
         db.prepare('DELETE FROM v2_outbox WHERE task=?').run(taskId);
         return getTask(taskId);
       });
@@ -534,28 +534,33 @@ export class WorkspaceGatewayDO extends DurableObject {
       const p = JSON.parse(t.payload);
       const hasTools = Array.isArray(p.tools) && p.tools.length > 0;
       const executionConfig = buildExecutionConfig(t);
+      const history = Array.isArray(p.history) ? p.history : [];
+      const cwdHint = p.executionContext?.cwdHint ?? null;
+      const clientInstructions = Array.isArray(p.executionContext?.clientInstructions) ? p.executionContext.clientInstructions : [];
+      const runtimeContext = Array.isArray(p.executionContext?.runtimeContext) ? p.executionContext.runtimeContext : [];
+      const { claimRule, ...execConfigCompact } = executionConfig;
       return mcpResult({
         taskId: t.id,
-        sessionId: t.session_id,
+        ...(t.session_id ? { sessionId: t.session_id } : {}),
         preferredModel: t.model || 'auto',
-        reasoningEffort: t.effort || null,
-        executionConfig,
+        ...(t.effort ? { reasoningEffort: t.effort } : {}),
+        executionConfig: execConfigCompact,
         prompt: p.prompt,
-        history: p.history ?? [],
-        cwdHint: p.executionContext?.cwdHint ?? null,
-        clientInstructions: p.executionContext?.clientInstructions ?? [],
-        runtimeContext: p.executionContext?.runtimeContext ?? [],
-        ...(hasTools ? { localToolNames: p.tools.map(x => x.function.name), localTools: p.tools } : {}),
-        instruction: executionConfig.claimRule + (hasTools
-          ? '\n本地工具说明：所有本机文件、终端与插件操作必须由主线程调用 call_local_tool（传入 localTools 中的原样 local_agent__* 名称与参数，不要用云端沙箱代替本机）。call_local_tool 默认等待最多 30 秒并直接返回结果；超时未完时再调 get_local_tool_result。遵守用户意图与 clientInstructions，最终通过 complete_task(taskId, text) 交付。'
-          : '\n纯对话任务：结合 history 完整回答 prompt，最终通过 complete_task(taskId, text) 交付。')
+        ...(history.length ? { history } : {}),
+        ...(cwdHint ? { cwdHint } : {}),
+        ...(clientInstructions.length ? { clientInstructions } : {}),
+        ...(runtimeContext.length ? { runtimeContext } : {}),
+        ...(hasTools ? { localTools: p.tools } : {}),
+        instruction: claimRule + (hasTools
+          ? '\n本地工具：由主线程调 call_local_tool（原样 local_agent__* 名称与参数，支持一次并行发起多个调用，勿用云端沙箱替代本机）；默认等待 30s 直接返回，未完再调 get_local_tool_result。最终用 complete_task(taskId, text) 交付。'
+          : '\n纯对话：直接结合上下文回答后用 complete_task(taskId, text) 交付。')
       });
     });
 
-    // Tool 4: call_local_tool (built-in 30s wait for 1-round-trip speed!)
+    // Tool 4: call_local_tool (built-in 30s wait, supports concurrent calls per task)
     server.registerTool('call_local_tool', {
       title: 'Call Local Tool',
-      description: 'Execute a local Agent tool from localTools on the user PC (using its exact local_agent__* name). Waits up to 30s and usually returns the completed result directly; if still running, returns callId for get_local_tool_result.',
+      description: 'Execute a local Agent tool from localTools on the user PC (using its exact local_agent__* name). Supports concurrent calls with distinct requestIds; waits up to 30s and returns the completed result directly, or returns callId for get_local_tool_result.',
       inputSchema: z.strictObject({
         taskId: z.string().uuid(),
         requestId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
@@ -578,8 +583,6 @@ export class WorkspaceGatewayDO extends DurableObject {
       if (callRow) {
         if (callRow.digest !== digest) throw Error('同一 requestId 不得更换工具或参数，请使用新的 requestId');
       } else {
-        const unfinished = db.prepare("SELECT id, alias, state FROM v2_calls WHERE task_id=? AND state<>'completed' LIMIT 1").get(taskId);
-        if (unfinished) throw Error(`上一工具调用 (${unfinished.id}) 尚未完成，请先用 get_local_tool_result 等待完成`);
         const callId = 'call_' + randomUUID().replaceAll('-', '');
         const now = Date.now();
         db.prepare("INSERT INTO v2_calls(id, task_id, request_id, digest, alias, actual_name, args, state, result, created, updated) VALUES(?,?,?,?,?,?,?,'queued',NULL,?,?)")
@@ -673,7 +676,8 @@ export class WorkspaceGatewayDO extends DurableObject {
       const pending = db.prepare("SELECT id FROM v2_calls WHERE task_id=? AND state<>'completed' LIMIT 1").get(taskId);
       if (pending) throw Error(`本地工具调用 (${pending.id}) 尚未回传结果，请先取得结果再交付`);
 
-      db.prepare("UPDATE v2_tasks SET status='done', result=?, updated=? WHERE id=?").run(text, Date.now(), taskId);
+      const doneAt = Date.now();
+      db.prepare("UPDATE v2_tasks SET status='done', result=?, done_at=?, updated=? WHERE id=?").run(text, doneAt, doneAt, taskId);
       self.wakeTask(taskId);
       return mcpResult({ delivered: true });
     });
@@ -936,25 +940,36 @@ export class WorkspaceGatewayDO extends DurableObject {
         const taskId = pollMatch[1];
         const cursor = Math.max(0, Number(url.searchParams.get('cursor') ?? 0) || 0);
         const waitMs = Math.min(25000, Math.max(0, Number(url.searchParams.get('wait') ?? 25000) || 0));
+        const multi = url.searchParams.get('multi') === '1';
         const deadline = Date.now() + waitMs;
 
-        const inspect = () => {
+        const inspect = (claimQueued = true) => {
           const t = this.db.prepare('SELECT status, result, error FROM v2_tasks WHERE id=? AND expires>?').get(taskId, Date.now());
           if (!t) return { type: 'cancelled', reason: 'not_found' };
 
           const progress = this.db.prepare('SELECT seq, text, created FROM v2_progress WHERE task_id=? AND seq>? ORDER BY seq ASC LIMIT 50').all(taskId, cursor);
           const nextCursor = progress.length ? progress.at(-1).seq : cursor;
 
-          const queued = this.db.prepare("SELECT id, actual_name, args FROM v2_calls WHERE task_id=? AND state='queued' ORDER BY created ASC LIMIT 1").get(taskId);
-          if (queued) {
-            this.db.prepare("UPDATE v2_calls SET state='issued', updated=? WHERE id=? AND state='queued'").run(Date.now(), queued.id);
-            return {
-              type: 'tool_call',
-              status: t.status,
-              nextCursor,
-              progress,
-              toolCall: { id: queued.id, name: queued.actual_name, arguments: queued.args }
-            };
+          const limit = multi ? 16 : 1;
+          const queuedList = this.db.prepare(`SELECT id, actual_name, args FROM v2_calls WHERE task_id=? AND state='queued' ORDER BY created ASC LIMIT ${limit}`).all(taskId);
+          if (queuedList.length) {
+            if (!claimQueued) return { type: 'queued_pending' };
+            const now = Date.now();
+            const toolCalls = [];
+            for (const q of queuedList) {
+              const upd = this.db.prepare("UPDATE v2_calls SET state='issued', updated=? WHERE id=? AND state='queued'").run(now, q.id);
+              if (upd.changes > 0) toolCalls.push({ id: q.id, name: q.actual_name, arguments: q.args });
+            }
+            if (toolCalls.length) {
+              return {
+                type: 'tool_call',
+                status: t.status,
+                nextCursor,
+                progress,
+                toolCall: toolCalls[0],
+                ...(multi ? { toolCalls } : {})
+              };
+            }
           }
           if (progress.length) return { type: 'progress', status: t.status, nextCursor, progress };
           if (t.status === 'done') return { type: 'done', status: 'done', nextCursor, result: t.result ?? '' };
@@ -962,26 +977,34 @@ export class WorkspaceGatewayDO extends DurableObject {
           return null;
         };
 
-        let event = inspect();
+        let event = inspect(!multi);
         while (!event && Date.now() < deadline && !request.signal?.aborted) {
           await this.waitTask(taskId, Math.min(5000, deadline - Date.now()), request.signal);
-          event = inspect();
+          event = inspect(!multi);
+        }
+        if (event?.type === 'queued_pending') {
+          const coalesceMs = Math.min(120, Math.max(0, deadline - Date.now()));
+          if (coalesceMs > 0 && !request.signal?.aborted) {
+            await new Promise(r => setTimeout(r, coalesceMs));
+          }
+          event = inspect(true);
         }
         if (event) return jsonResp(event);
         const cur = this.db.prepare('SELECT status FROM v2_tasks WHERE id=?').get(taskId);
         return jsonResp({ type: 'wait', status: cur?.status ?? 'cancelled', nextCursor: cursor });
       }
 
-      // POST /api/tasks/:id/tool-result
+      // POST /api/tasks/:id/tool-result (supports single callId or batch results[])
       const resMatch = /^\/api\/tasks\/([a-f0-9-]{36})\/tool-result$/i.exec(path);
       if (resMatch && method === 'POST') {
         const taskId = resMatch[1];
         const body = await request.json().catch(() => null);
-        if (!body || typeof body.callId !== 'string') return jsonResp({ error: '缺少 callId' }, 400);
+        const items = Array.isArray(body?.results)
+          ? body.results.filter(r => r && typeof r.callId === 'string')
+          : (body && typeof body.callId === 'string' ? [{ callId: body.callId, content: body.content }] : []);
+        if (!items.length) return jsonResp({ error: '缺少 callId' }, 400);
         const t = this.db.prepare('SELECT * FROM v2_tasks WHERE id=? AND expires>?').get(taskId, Date.now());
         if (!t) return jsonResp({ error: '任务不存在' }, 404);
-        const call = this.db.prepare('SELECT * FROM v2_calls WHERE id=? AND task_id=?').get(body.callId, taskId);
-        if (!call) return jsonResp({ error: 'callId 不属于此任务' }, 404);
 
         let catalogChanged = false;
         if (Array.isArray(body.tools) && body.toolNameMap) {
@@ -997,12 +1020,19 @@ export class WorkspaceGatewayDO extends DurableObject {
           }
         }
 
-        const raw = typeof body.content === 'string' ? body.content : JSON.stringify(body.content ?? '');
-        const data = { text: raw };
-
-        this.db.prepare("UPDATE v2_calls SET state='completed', result=?, updated=? WHERE id=?").run(JSON.stringify({ data, catalogChanged }), Date.now(), call.id);
-        this.wakeTool(call.id);
-        return jsonResp({ ok: true });
+        let matched = 0;
+        const now = Date.now();
+        for (const item of items) {
+          const call = this.db.prepare('SELECT id FROM v2_calls WHERE id=? AND task_id=?').get(item.callId, taskId);
+          if (!call) continue;
+          const raw = typeof item.content === 'string' ? item.content : JSON.stringify(item.content ?? '');
+          const data = { text: raw };
+          this.db.prepare("UPDATE v2_calls SET state='completed', result=?, updated=? WHERE id=?").run(JSON.stringify({ data, catalogChanged }), now, call.id);
+          this.wakeTool(call.id);
+          matched++;
+        }
+        if (!matched) return jsonResp({ error: 'callId 不属于此任务' }, 404);
+        return jsonResp({ ok: true, count: matched });
       }
 
       // POST /api/tasks/:id/cancel
@@ -1077,7 +1107,7 @@ export class WorkspaceGatewayDO extends DurableObject {
         const now = Date.now();
         const oauthAccess = this.db.prepare("SELECT count(*) AS n FROM v2_oauth WHERE kind='access' AND expires>?").get(now).n;
         const subs = this.db.prepare('SELECT id, created, expires FROM v2_subs WHERE expires>?').all(now);
-        const tasks = this.db.prepare('SELECT id, session_id, status, model, effort, created, updated FROM v2_tasks WHERE expires>? ORDER BY created DESC LIMIT 30').all(now);
+        const tasks = this.db.prepare('SELECT id, session_id, status, model, effort, created, claimed_at, done_at, updated FROM v2_tasks WHERE expires>? ORDER BY created DESC LIMIT 30').all(now);
         const storedProxy = this.getMeta('proxy_key');
         return jsonResp({
           version: VERSION,

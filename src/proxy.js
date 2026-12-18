@@ -128,7 +128,8 @@ function extractCwdFromText(text) {
   return null;
 }
 
-function maybeLocalTitleReply(promptText, responseFormat) {
+function maybeLocalTitleReply(promptText, responseFormat, systemText = '') {
+  const combinedSys = String(systemText ?? '');
   const dshTitle = /^Generate the session title from this JSON array of human messages:\s*(\[[\s\S]*\])$/.exec(promptText);
   if (dshTitle) {
     let title = '新对话';
@@ -146,7 +147,28 @@ function maybeLocalTitleReply(promptText, responseFormat) {
     const wantJson = responseFormat?.type === 'json_schema' || responseFormat?.type === 'json_object' || promptText.includes('Fill the structured title field');
     return wantJson ? JSON.stringify({ title, description }) : title;
   }
+  // Claude Code / Anthropic client background new-topic & title classifier
+  if (/Analyze if this message indicates a new conversation topic/i.test(combinedSys + '\n' + promptText)) {
+    const cleanQ = promptText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const title = Array.from(cleanQ || 'New Topic').slice(0, 24).join('') || 'New Topic';
+    return JSON.stringify({ isNewTopic: true, title });
+  }
+  // Claude Code / Cherry Studio / OpenCode generic background title generation
+  const genericTitle =
+    /^Please write a (?:5-10|short|brief|concise)[\s\S]{0,40}title for the following conversation[:：]\s*([\s\S]+)$/i.exec(promptText) ||
+    /^使用四到五个字直接返回这句话的简要主题[\s\S]*?[:：]\s*([\s\S]+)$/.exec(promptText) ||
+    (/^(?:Generate|Create|Write) a (?:short|brief|concise) title/i.test(combinedSys) && promptText.length <= 2000 ? [null, promptText] : null);
+  if (genericTitle) {
+    const cleanQ = String(genericTitle[1] ?? '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    return Array.from(cleanQ || '新对话').slice(0, 28).join('') || '新对话';
+  }
   return null;
+}
+
+function linkAbortSignal(reqSignal) {
+  const stop = new AbortController();
+  const signal = reqSignal ? AbortSignal.any([stop.signal, reqSignal]) : stop.signal;
+  return { stop, signal };
 }
 
 function resolveSessionId(request, body, firstUserText, protocol) {
@@ -243,10 +265,25 @@ async function waitForNextTurn(gateway, taskId, initialCursor, signal, { maxWait
       lastPing = Date.now();
     }
 
-    const queued = db.prepare("SELECT id, actual_name, args FROM v2_calls WHERE task_id=? AND state='queued' ORDER BY created ASC LIMIT 1").get(taskId);
-    if (queued) {
-      db.prepare("UPDATE v2_calls SET state='issued', updated=? WHERE id=? AND state='queued'").run(Date.now(), queued.id);
-      return { type: 'tool_call', toolCall: { id: queued.id, name: queued.actual_name, arguments: queued.args } };
+    const hasQueued = db.prepare("SELECT id FROM v2_calls WHERE task_id=? AND state='queued' LIMIT 1").get(taskId);
+    if (hasQueued) {
+      // Brief coalesce window so parallel call_local_tool requests from the same Dot turn batch together
+      const coalesceMs = Number.isFinite(deadline) ? Math.min(120, Math.max(0, deadline - Date.now())) : 120;
+      if (coalesceMs > 0 && !signal?.aborted) {
+        await new Promise(resolve => {
+          const onAbort = () => { clearTimeout(t); resolve(); };
+          const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, coalesceMs);
+          signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      const queuedList = db.prepare("SELECT id, actual_name, args FROM v2_calls WHERE task_id=? AND state='queued' ORDER BY created ASC LIMIT 16").all(taskId);
+      const now = Date.now();
+      const toolCalls = [];
+      for (const q of queuedList) {
+        const upd = db.prepare("UPDATE v2_calls SET state='issued', updated=? WHERE id=? AND state='queued'").run(now, q.id);
+        if (upd.changes > 0) toolCalls.push({ id: q.id, name: q.actual_name, arguments: q.args });
+      }
+      if (toolCalls.length) return { type: 'tool_calls', toolCalls };
     }
 
     if (t.status === 'done') return { type: 'done', result: t.result ?? '' };
@@ -313,7 +350,8 @@ async function handleOpenAiChat(request, gateway, defaultModel) {
 
   // Local title fast-path
   if (!toolOutputs.length) {
-    const title = maybeLocalTitleReply(prompt, body.response_format);
+    const sysText = clientInstructions.map(x => x.text).join('\n');
+    const title = maybeLocalTitleReply(prompt, body.response_format, sysText);
     if (title !== null) return openAiQuickResponse(responseModel, stream, title, prompt);
   }
 
@@ -343,15 +381,23 @@ async function handleOpenAiChat(request, gateway, defaultModel) {
 
   if (!stream) {
     const outcome = await waitForNextTurn(gateway, started.taskId, started.cursor, request.signal, { maxWaitMs: 90000 });
-    if (outcome.type === 'tool_call') {
+    if (outcome.type === 'tool_calls') {
       return proxyJson({
         id: completionId, object: 'chat.completion', created, model: responseModel,
         choices: [{
           index: 0,
-          message: { role: 'assistant', content: null, tool_calls: [{ id: outcome.toolCall.id, type: 'function', function: { name: outcome.toolCall.name, arguments: outcome.toolCall.arguments } }] },
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: outcome.toolCalls.map(tc => ({
+              id: tc.id,
+              type: 'function',
+              function: { name: tc.name, arguments: tc.arguments }
+            }))
+          },
           finish_reason: 'tool_calls'
         }],
-        usage: { prompt_tokens: promptTokens, completion_tokens: 32, total_tokens: promptTokens + 32 }
+        usage: { prompt_tokens: promptTokens, completion_tokens: 32 * outcome.toolCalls.length, total_tokens: promptTokens + 32 * outcome.toolCalls.length }
       });
     }
     if (outcome.type === 'done') {
@@ -366,6 +412,7 @@ async function handleOpenAiChat(request, gateway, defaultModel) {
   }
 
   const enc = new TextEncoder();
+  const { stop, signal } = linkAbortSignal(request.signal);
   const sse = new ReadableStream({
     start(ctrl) {
       const push = s => { try { ctrl.enqueue(enc.encode(s)); } catch {} };
@@ -375,19 +422,21 @@ async function handleOpenAiChat(request, gateway, defaultModel) {
       }) + '\n\n');
 
       chunk({ role: 'assistant' });
-      void waitForNextTurn(gateway, started.taskId, started.cursor, request.signal, {
+      void waitForNextTurn(gateway, started.taskId, started.cursor, signal, {
         maxWaitMs: Infinity,
         onProgress: txt => chunk({ reasoning_content: `[Dot] ${txt}\n` }),
         onPing: () => push(': ping\n\n')
       }).then(outcome => {
-        if (outcome.type === 'tool_call') {
-          chunk({
-            tool_calls: [{
-              index: 0,
-              id: outcome.toolCall.id,
-              type: 'function',
-              function: { name: outcome.toolCall.name, arguments: outcome.toolCall.arguments }
-            }]
+        if (outcome.type === 'tool_calls') {
+          outcome.toolCalls.forEach((tc, idx) => {
+            chunk({
+              tool_calls: [{
+                index: idx,
+                id: tc.id,
+                type: 'function',
+                function: { name: tc.name, arguments: tc.arguments }
+              }]
+            });
           });
           chunk({}, 'tool_calls');
         } else if (outcome.type === 'done') {
@@ -400,7 +449,8 @@ async function handleOpenAiChat(request, gateway, defaultModel) {
         push('data: [DONE]\n\n');
         try { ctrl.close(); } catch {}
       }).catch(err => { try { ctrl.error(err); } catch {} });
-    }
+    },
+    cancel() { stop.abort(); }
   });
   return new Response(sse, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', ...PROXY_CORS_HEADERS } });
 }
@@ -478,8 +528,12 @@ async function handleOpenAiResponses(request, gateway, defaultModel) {
     }
     if (role === 'user') {
       const text = stripNotices(raw, notices);
-      if (text) convo.push({ role: 'user', content: text });
+      if (text) {
+        toolOutputs.length = 0;
+        convo.push({ role: 'user', content: text });
+      }
     } else if (role === 'assistant' && raw.trim()) {
+      toolOutputs.length = 0;
       convo.push({ role: 'assistant', content: raw.trim() });
     }
   }
@@ -489,7 +543,8 @@ async function handleOpenAiResponses(request, gateway, defaultModel) {
   if (!toolOutputs.length && !prompt) return openAiErr('No user input text detected.');
 
   if (!toolOutputs.length) {
-    const title = maybeLocalTitleReply(prompt, body.text?.format);
+    const sysText = clientInstructions.map(x => x.text).join('\n');
+    const title = maybeLocalTitleReply(prompt, body.text?.format, sysText);
     if (title !== null) return responsesQuickReply(responseModel, stream, title, prompt);
   }
 
@@ -525,16 +580,16 @@ async function handleOpenAiResponses(request, gateway, defaultModel) {
 
   if (!stream) {
     const outcome = await waitForNextTurn(gateway, started.taskId, started.cursor, request.signal, { maxWaitMs: 90000 });
-    if (outcome.type === 'tool_call') {
-      const item = {
+    if (outcome.type === 'tool_calls') {
+      const fcItems = outcome.toolCalls.map(tc => ({
         id: 'fc_' + randomUUID().replaceAll('-', '').slice(0, 24),
         type: 'function_call',
         status: 'completed',
-        call_id: outcome.toolCall.id,
-        name: outcome.toolCall.name,
-        arguments: outcome.toolCall.arguments
-      };
-      return proxyJson(buildResponseObj('completed', [item], ''));
+        call_id: tc.id,
+        name: tc.name,
+        arguments: tc.arguments
+      }));
+      return proxyJson(buildResponseObj('completed', fcItems, ''));
     }
     if (outcome.type === 'done') {
       const item = {
@@ -550,6 +605,7 @@ async function handleOpenAiResponses(request, gateway, defaultModel) {
   }
 
   const enc = new TextEncoder();
+  const { stop, signal } = linkAbortSignal(request.signal);
   const sse = new ReadableStream({
     start(ctrl) {
       const push = s => { try { ctrl.enqueue(enc.encode(s)); } catch {} };
@@ -559,27 +615,31 @@ async function handleOpenAiResponses(request, gateway, defaultModel) {
       ev('response.created', { response: base });
       ev('response.in_progress', { response: base });
 
-      void waitForNextTurn(gateway, started.taskId, started.cursor, request.signal, {
+      void waitForNextTurn(gateway, started.taskId, started.cursor, signal, {
         maxWaitMs: Infinity,
         onProgress: () => push(': ping\n\n'),
         onPing: () => push(': ping\n\n')
       }).then(outcome => {
-        if (outcome.type === 'tool_call') {
-          const itemId = 'fc_' + randomUUID().replaceAll('-', '').slice(0, 24);
-          const item = {
-            id: itemId,
-            type: 'function_call',
-            status: 'in_progress',
-            call_id: outcome.toolCall.id,
-            name: outcome.toolCall.name,
-            arguments: ''
-          };
-          ev('response.output_item.added', { output_index: 0, item });
-          ev('response.function_call_arguments.delta', { item_id: itemId, output_index: 0, delta: outcome.toolCall.arguments });
-          ev('response.function_call_arguments.done', { item_id: itemId, output_index: 0, arguments: outcome.toolCall.arguments });
-          const doneItem = { ...item, status: 'completed', arguments: outcome.toolCall.arguments };
-          ev('response.output_item.done', { output_index: 0, item: doneItem });
-          ev('response.completed', { response: buildResponseObj('completed', [doneItem], '') });
+        if (outcome.type === 'tool_calls') {
+          const doneItems = [];
+          outcome.toolCalls.forEach((tc, idx) => {
+            const itemId = 'fc_' + randomUUID().replaceAll('-', '').slice(0, 24);
+            const item = {
+              id: itemId,
+              type: 'function_call',
+              status: 'in_progress',
+              call_id: tc.id,
+              name: tc.name,
+              arguments: ''
+            };
+            ev('response.output_item.added', { output_index: idx, item });
+            ev('response.function_call_arguments.delta', { item_id: itemId, output_index: idx, delta: tc.arguments });
+            ev('response.function_call_arguments.done', { item_id: itemId, output_index: idx, arguments: tc.arguments });
+            const doneItem = { ...item, status: 'completed', arguments: tc.arguments };
+            ev('response.output_item.done', { output_index: idx, item: doneItem });
+            doneItems.push(doneItem);
+          });
+          ev('response.completed', { response: buildResponseObj('completed', doneItems, '') });
         } else if (outcome.type === 'done') {
           const itemId = 'msg_' + randomUUID().replaceAll('-', '').slice(0, 24);
           const msgItem = { id: itemId, type: 'message', status: 'in_progress', role: 'assistant', content: [] };
@@ -596,7 +656,8 @@ async function handleOpenAiResponses(request, gateway, defaultModel) {
         }
         try { ctrl.close(); } catch {}
       }).catch(err => { try { ctrl.error(err); } catch {} });
-    }
+    },
+    cancel() { stop.abort(); }
   });
   return new Response(sse, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', ...PROXY_CORS_HEADERS } });
 }
@@ -683,6 +744,13 @@ async function handleClaudeMessages(request, gateway, defaultModel) {
   const prompt = toolOutputs.length ? '' : (lastTurn?.role === 'user' ? lastTurn.content : '');
   if (!toolOutputs.length && !prompt) return claudeErr('No user text content detected in messages.');
 
+  // Local title / new-topic classifier fast-path for Claude clients
+  if (!toolOutputs.length) {
+    const sysText = clientInstructions.map(x => x.text).join('\n');
+    const title = maybeLocalTitleReply(prompt, null, sysText);
+    if (title !== null) return claudeQuickResponse(responseModel, stream, title, prompt);
+  }
+
   const history = toolOutputs.length ? [] : convo.slice(0, -1);
   const firstUser = history.find(m => m.role === 'user')?.content ?? prompt;
   const sessionId = resolveSessionId(request, body, firstUser, 'claude');
@@ -699,14 +767,17 @@ async function handleClaudeMessages(request, gateway, defaultModel) {
 
   if (!stream) {
     const outcome = await waitForNextTurn(gateway, started.taskId, started.cursor, request.signal, { maxWaitMs: 90000 });
-    if (outcome.type === 'tool_call') {
-      let parsedInput = {};
-      try { parsedInput = JSON.parse(outcome.toolCall.arguments || '{}'); } catch {}
+    if (outcome.type === 'tool_calls') {
+      const content = outcome.toolCalls.map(tc => {
+        let parsedInput = {};
+        try { parsedInput = JSON.parse(tc.arguments || '{}'); } catch {}
+        return { type: 'tool_use', id: tc.id, name: tc.name, input: parsedInput };
+      });
       return proxyJson({
         id: msgId, type: 'message', role: 'assistant', model: responseModel,
-        content: [{ type: 'tool_use', id: outcome.toolCall.id, name: outcome.toolCall.name, input: parsedInput }],
+        content,
         stop_reason: 'tool_use', stop_sequence: null,
-        usage: { input_tokens: inputTokens, output_tokens: 32 }
+        usage: { input_tokens: inputTokens, output_tokens: 32 * content.length }
       });
     }
     if (outcome.type === 'done') {
@@ -721,6 +792,7 @@ async function handleClaudeMessages(request, gateway, defaultModel) {
   }
 
   const enc = new TextEncoder();
+  const { stop, signal } = linkAbortSignal(request.signal);
   const sse = new ReadableStream({
     start(ctrl) {
       const push = s => { try { ctrl.enqueue(enc.encode(s)); } catch {} };
@@ -743,7 +815,7 @@ async function handleClaudeMessages(request, gateway, defaultModel) {
         blockIndex++;
       };
 
-      void waitForNextTurn(gateway, started.taskId, started.cursor, request.signal, {
+      void waitForNextTurn(gateway, started.taskId, started.cursor, signal, {
         maxWaitMs: Infinity,
         onProgress: txt => {
           if (!thinkingOpen) {
@@ -755,17 +827,20 @@ async function handleClaudeMessages(request, gateway, defaultModel) {
         onPing: () => ev('ping', {})
       }).then(outcome => {
         closeThinking();
-        if (outcome.type === 'tool_call') {
-          ev('content_block_start', {
-            index: blockIndex,
-            content_block: { type: 'tool_use', id: outcome.toolCall.id, name: outcome.toolCall.name, input: {} }
-          });
-          ev('content_block_delta', {
-            index: blockIndex,
-            delta: { type: 'input_json_delta', partial_json: outcome.toolCall.arguments || '{}' }
-          });
-          ev('content_block_stop', { index: blockIndex });
-          ev('message_delta', { delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 32 } });
+        if (outcome.type === 'tool_calls') {
+          for (const tc of outcome.toolCalls) {
+            ev('content_block_start', {
+              index: blockIndex,
+              content_block: { type: 'tool_use', id: tc.id, name: tc.name, input: {} }
+            });
+            ev('content_block_delta', {
+              index: blockIndex,
+              delta: { type: 'input_json_delta', partial_json: tc.arguments || '{}' }
+            });
+            ev('content_block_stop', { index: blockIndex });
+            blockIndex++;
+          }
+          ev('message_delta', { delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 32 * outcome.toolCalls.length } });
         } else if (outcome.type === 'done') {
           ev('content_block_start', { index: blockIndex, content_block: { type: 'text', text: '' } });
           ev('content_block_delta', { index: blockIndex, delta: { type: 'text_delta', text: outcome.result } });
@@ -781,9 +856,39 @@ async function handleClaudeMessages(request, gateway, defaultModel) {
         ev('message_stop', {});
         try { ctrl.close(); } catch {}
       }).catch(err => { try { ctrl.error(err); } catch {} });
-    }
+    },
+    cancel() { stop.abort(); }
   });
   return new Response(sse, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', ...PROXY_CORS_HEADERS } });
+}
+
+function claudeQuickResponse(model, stream, text, prompt) {
+  const msgId = 'msg_' + randomUUID().replaceAll('-', '').slice(0, 24);
+  const inputTokens = approxTokens(prompt);
+  const outputTokens = approxTokens(text);
+  if (!stream) {
+    return proxyJson({
+      id: msgId, type: 'message', role: 'assistant', model,
+      content: [{ type: 'text', text }],
+      stop_reason: 'end_turn', stop_sequence: null,
+      usage: { input_tokens: inputTokens, output_tokens: outputTokens }
+    });
+  }
+  const ev = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+  const body =
+    ev('message_start', {
+      message: {
+        id: msgId, type: 'message', role: 'assistant', model,
+        content: [], stop_reason: null, stop_sequence: null,
+        usage: { input_tokens: inputTokens, output_tokens: 0 }
+      }
+    }) +
+    ev('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }) +
+    ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text } }) +
+    ev('content_block_stop', { index: 0 }) +
+    ev('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: outputTokens } }) +
+    ev('message_stop', {});
+  return new Response(body, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', ...PROXY_CORS_HEADERS } });
 }
 
 // =========================================================================
