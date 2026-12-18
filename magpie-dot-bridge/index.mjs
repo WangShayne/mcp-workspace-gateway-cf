@@ -190,12 +190,56 @@ function keepaliveToolCall(tools, seq, elapsedMs) {
   return null;
 }
 
-function quickMessage(model, stream, content) {
+function estimatedTokens(text) {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (const ch of String(text)) {
+    const cp = ch.codePointAt(0);
+    if (
+      (cp >= 0x2e80 && cp <= 0x9fff) ||
+      (cp >= 0xac00 && cp <= 0xd7af) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xff00 && cp <= 0xffef) ||
+      (cp >= 0x20000 && cp <= 0x2fa1f)
+    ) cjk++;
+    else other++;
+  }
+  return Math.ceil(cjk + other / 3.5);
+}
+
+function estimatePromptTokens(body) {
+  let tokens = 8;
+  for (const m of body?.messages ?? []) {
+    tokens += 4;
+    tokens += estimatedTokens(`${m?.role ?? ''} ${m?.name ?? ''} ${m?.tool_call_id ?? ''}`);
+    tokens += estimatedTokens(msgText(m));
+    if (m?.tool_calls) tokens += estimatedTokens(JSON.stringify(m.tool_calls));
+    if (m?.function_call) tokens += estimatedTokens(JSON.stringify(m.function_call));
+  }
+  if (Array.isArray(body?.tools) && body.tools.length) {
+    tokens += 8 + estimatedTokens(JSON.stringify(body.tools));
+  }
+  return Math.max(1, tokens);
+}
+
+function usageFor(promptTokens, outputText) {
+  const completionTokens = estimatedTokens(outputText);
+  return {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: promptTokens + completionTokens
+  };
+}
+
+function quickMessage(model, stream, content, promptTokens = 0) {
   const meta = { id: 'chatcmpl-' + randomUUID(), model, created: Math.floor(Date.now() / 1000) };
   const answer = { role: 'assistant', content };
-  if (!stream) return Response.json({ ...meta, object: 'chat.completion', choices: [{ index: 0, message: answer, finish_reason: 'stop' }] });
+  const usage = usageFor(promptTokens, content);
+  if (!stream) return Response.json({ ...meta, object: 'chat.completion', choices: [{ index: 0, message: answer, finish_reason: 'stop' }], usage });
   const chunk = (delta, finish_reason = null) => 'data: ' + JSON.stringify({ ...meta, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason }] }) + '\n\n';
-  return new Response(chunk(answer) + chunk({}, 'stop') + 'data: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' } });
+  const usageChunk = 'data: ' + JSON.stringify({ ...meta, object: 'chat.completion.chunk', choices: [], usage }) + '\n\n';
+  return new Response(chunk(answer) + chunk({}, 'stop') + usageChunk + 'data: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' } });
 }
 
 const errorJson = (message, status = 400) => Response.json({ error: { message, type: 'dot_bridge' } }, { status });
@@ -237,6 +281,8 @@ async function handle(input, init, auth) {
   if (!models.has(model) || !Array.isArray(body.messages)) {
     return errorJson('请刷新 Dot Bridge 模型列表并选择已登记的型号。');
   }
+  const promptTokens = estimatePromptTokens(body);
+  const quick = content => quickMessage(model, body.stream, content, promptTokens);
 
   const cwd = detectCwd(req, body);
   const rawSummary = `roles=[${body.messages.slice(-6).map(m => m?.role ?? '?').join(',')}], lastTypes=[${Array.isArray(body.messages.at(-1)?.content) ? body.messages.at(-1).content.map(p => typeof p === 'string' ? 'string' : p?.type ?? '?').join(',') : typeof body.messages.at(-1)?.content}]`;
@@ -289,7 +335,7 @@ async function handle(input, init, auth) {
         const first = JSON.parse(dshTitle[1]).find(v => typeof v === 'string' && v.trim() && !v.startsWith('<system-reminder>'));
         if (first) title = Array.from(first.replace(/\s+/g, ' ').trim()).slice(0, 28).join('');
       } catch {}
-      return quickMessage(model, body.stream, title);
+      return quick(title);
     }
     const codexTitle = inputText.startsWith('You are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title for a task') && /\nUser prompt:\s*([\s\S]+)$/.exec(inputText);
     if (codexTitle) {
@@ -297,12 +343,12 @@ async function handle(input, init, auth) {
       const title = Array.from(cleanQ || '新对话').slice(0, 32).join('') || '新对话';
       const description = Array.from(cleanQ || title).slice(0, 96).join('') || title;
       const wantJson = body.response_format?.type === 'json_schema' || body.response_format?.type === 'json_object' || inputText.includes('Fill the structured title field');
-      return quickMessage(model, body.stream, wantJson ? JSON.stringify({ title, description }) : title);
+      return quick(wantJson ? JSON.stringify({ title, description }) : title);
     }
   }
 
   if (!toolResponse && !trailingNoticeCandidate && (lastMsg?.role !== 'user' || !inputText)) {
-    return quickMessage(model, body.stream, `没有检测到用户文本，未派单。（诊断：${rawSummary}）`);
+    return quick(`没有检测到用户文本，未派单。（诊断：${rawSummary}）`);
   }
 
   const modelEntry = models.get(model);
@@ -349,7 +395,7 @@ async function handle(input, init, auth) {
         `本地工具：${callerTools.length} 项 · 工作目录：${cwd || '未提供'}`,
         `会话：${source ? `${source} (${sid.slice(0, 12)})` : '临时会话'}${active ? ` · 进行中任务：${active.task_id}` : ''}`
       ];
-      return quickMessage(model, body.stream, lines.join('\n'));
+      return quick(lines.join('\n'));
     }
 
     if (inputText === '/dot reset') {
@@ -357,32 +403,32 @@ async function handle(input, init, auth) {
         await gwFetch(cred, `/api/tasks/${active.task_id}/cancel`, { method: 'POST', signal: req.signal }).catch(() => {});
         store.clearActive(sid, active.task_id);
         activeDisplays.get(sid)?.abort('manual-reset');
-        return quickMessage(model, body.stream, `已取消挂起任务：${active.task_id}，现在可以正常发送新消息。`);
+        return quick(`已取消挂起任务：${active.task_id}，现在可以正常发送新消息。`);
       }
-      return quickMessage(model, body.stream, '当前会话没有挂起任务。');
+      return quick('当前会话没有挂起任务。');
     }
 
     if (inputText === '/dot result' || inputText === '/dot last') {
       const last = source ? store.getLastResult(sid) : null;
-      return quickMessage(model, body.stream, last ? last.answer : '当前会话暂无已保存的历史回答。');
+      return quick(last ? last.answer : '当前会话暂无已保存的历史回答。');
     }
 
     const effCmd = /^\/dot\s+effort(?:\s+([a-zA-Z0-9_-]+))?$/i.exec(inputText);
     if (effCmd) {
-      if (!source) return quickMessage(model, body.stream, '当前客户端未提供持久化会话 ID，无法锁定强度。');
+      if (!source) return quick('当前客户端未提供持久化会话 ID，无法锁定强度。');
       const arg = (effCmd[1] ?? '').toLowerCase();
       if (!arg) {
-        return quickMessage(model, body.stream, `模型 ${modelEntry.name} 可选强度：${modelEntry.efforts.join(' / ') || '无'}；当前锁定：${store.getEffort(sid) ?? '无'}。`);
+        return quick(`模型 ${modelEntry.name} 可选强度：${modelEntry.efforts.join(' / ') || '无'}；当前锁定：${store.getEffort(sid) ?? '无'}。`);
       }
       if (['clear', 'default', 'reset', 'off', 'none'].includes(arg)) {
         store.setEffort(sid, null);
-        return quickMessage(model, body.stream, '已解除本会话推理强度锁定。');
+        return quick('已解除本会话推理强度锁定。');
       }
       if (!modelEntry.efforts.includes(arg)) {
-        return quickMessage(model, body.stream, `模型 ${modelEntry.name} 不支持强度 ${arg}。`);
+        return quick(`模型 ${modelEntry.name} 不支持强度 ${arg}。`);
       }
       store.setEffort(sid, arg);
-      return quickMessage(model, body.stream, `已将本会话推理强度锁定为 ${arg}。`);
+      return quick(`已将本会话推理强度锁定为 ${arg}。`);
     }
   }
 
@@ -405,7 +451,7 @@ async function handle(input, init, auth) {
   if (isKeepalive) {
     if (!active) {
       const last = source ? store.getLastResult(sid) : null;
-      if (last) return quickMessage(model, body.stream, last.answer);
+      if (last) return quick(last.answer);
       return errorJson('保活回执无法关联到当前会话的待执行任务。', 409);
     }
     const raw = typeof lastMsg.content === 'string' ? lastMsg.content : JSON.stringify(lastMsg.content ?? '');
@@ -435,7 +481,7 @@ async function handle(input, init, auth) {
   } else if (inputText === '/dot wait' || inputText === '/dot resume') {
     if (!active) {
       const last = source ? store.getLastResult(sid) : null;
-      return quickMessage(model, body.stream, last ? last.answer : '当前会话没有正在执行的任务。');
+      return quick(last ? last.answer : '当前会话没有正在执行的任务。');
     }
     activeDisplays.get(sid)?.abort('reattach');
     taskId = active.task_id;
@@ -471,7 +517,7 @@ async function handle(input, init, auth) {
     cursor = 0;
     if (source) store.setActive(sid, taskId, model, effectiveEffort);
     if (!created.data.subscriptions) {
-      return quickMessage(model, body.stream, `任务已登记 (${taskId.slice(0, 8)})，但网关尚无有效的 work.ready 订阅。\n请在 ChatGPT/Dot 中完成连接并订阅一次 work.ready 后重试。`);
+      return quick(`任务已登记 (${taskId.slice(0, 8)})，但网关尚无有效的 work.ready 订阅。\n请在 ChatGPT/Dot 中完成连接并订阅一次 work.ready 后重试。`);
     }
   }
 
@@ -572,6 +618,7 @@ async function handle(input, init, auth) {
   if (!body.stream) {
     let content = '';
     const outcome = await runLoop(s => { content += s; }, () => {}, () => {});
+    const completionText = outcome?.toolCall ? JSON.stringify(outcome.toolCall.function ?? outcome.toolCall) : content;
     return Response.json({
       ...meta,
       object: 'chat.completion',
@@ -579,7 +626,8 @@ async function handle(input, init, auth) {
         index: 0,
         message: { role: 'assistant', content: content || null, ...(outcome?.toolCall ? { tool_calls: [outcome.toolCall] } : {}) },
         finish_reason: outcome?.toolCall ? 'tool_calls' : 'stop'
-      }]
+      }],
+      usage: usageFor(promptTokens, completionText)
     });
   }
 
@@ -588,14 +636,17 @@ async function handle(input, init, auth) {
     start(ctrl) {
       const send = s => { if (!signal.aborted) ctrl.enqueue(enc.encode(s)); };
       const chunk = (delta, finish_reason = null) => send('data: ' + JSON.stringify({ ...meta, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason }] }) + '\n\n');
+      let streamedOutput = '';
       chunk({ role: 'assistant' });
       void runLoop(
-        content => chunk({ content }),
+        content => { streamedOutput += content; chunk({ content }); },
         () => send(': waiting\n\n'),
         reasoning => chunk({ reasoning_content: reasoning })
       ).then(outcome => {
         if (outcome?.toolCall) chunk({ tool_calls: [{ index: 0, ...outcome.toolCall }] });
         chunk({}, outcome?.toolCall ? 'tool_calls' : 'stop');
+        const completionText = outcome?.toolCall ? JSON.stringify(outcome.toolCall.function ?? outcome.toolCall) : streamedOutput;
+        send('data: ' + JSON.stringify({ ...meta, object: 'chat.completion.chunk', choices: [], usage: usageFor(promptTokens, completionText) }) + '\n\n');
         send('data: [DONE]\n\n');
         try { ctrl.close(); } catch {}
       }).catch(err => ctrl.error(err));
