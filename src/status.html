@@ -112,11 +112,13 @@ const $=id=>document.getElementById(id);
 const DOT_PROMPT=`请先调用 gateway_status 确认连接正常，再为本连接订阅一次 work.ready 事件。
 之后每当收到 work.ready 通知时，按以下极简高速流程处理本地 Agent 任务：
 1. 直接使用通知中的 taskId 调用 claim_task(taskId) 领取任务（无需先调用 get_pending_tasks；仅在没有 taskId 时才用 get_pending_tasks 兜底）。
-2. 模型与子代理路由：
+2. 模型与子代理路由（遵循 claim_task 返回的 executionConfig 与 instruction）：
    - 若目标模型为 auto：由当前主线程直接处理并调用 complete_task 交付，无需创建子代理，无需调用 report_progress。
-   - 若目标模型非 auto：由主线程担任 MCP 代理（负责 call_local_tool / get_local_tool_result / complete_task，无需调用 report_progress 发回执），仅创建 1 个全新的零历史子代理并原生指定目标 model 与 reasoning_effort 执行核心任务（完整传递 prompt、history、clientInstructions、cwdHint 与本地工具结果）；完成后由主线程立即原样交付结果。若账号不支持该模型/强度，请如实通过 complete_task 返回 "DOT_EXEC_BLOCKED|<原错>"，严禁静默降级。
-3. 本地工具回调：如需读写本机文件、运行命令或调用插件，由主线程调用 call_local_tool 传入 localTools 中原样的 local_agent__* 名称与参数（不要用云端沙箱代替本机；支持使用不同 requestId 并发调用多个独立工具提速）；若超时未完，再用 get_local_tool_result(taskId, callId) 继续等待。
-4. 完成后立即调用 complete_task(taskId, text) 提交最终回答。`;
+   - 若目标模型非 auto：主线程仅作零开销 MCP 代理（不做额外分析、润色或改写，不调用 report_progress）。
+     · 当 executionConfig.reuseSubagent=true 时：直接向本会话上一任务（previousTaskId）的子代理续发本轮新增 prompt 及本次变更字段，严禁重复抄写历史对话、系统指令或未变更工具列表；若该子代理句柄已失效无法续聊，重新调用一次 claim_task(taskId) 获取完整上下文并新建零历史子代理。
+     · 当 executionConfig.reuseSubagent=false（首轮或切换模型/强度）时：仅创建 1 个全新零历史子代理，原生指定目标 model 与 reasoning_effort，透传本轮非空上下文并保留其句柄供同会话后续轮次复用；如账号不支持该模型/强度，通过 complete_task 返回 "DOT_EXEC_BLOCKED|<原错>"，严禁静默降级。
+3. 本地工具回调：如需读写本机文件、运行命令或调用插件，由主线程调用 call_local_tool 传入 localTools 中原样的 local_agent__* 名称与参数（不要用云端沙箱代替本机；支持用不同 requestId 并发调用多个独立工具）；拿到结果后仅把真实工具输出原样回传给子代理，勿重贴 prompt/历史/工具列表。
+4. 完成后立即调用 complete_task(taskId, text) 原样提交最终回答；交付后主线程自身对话仅简短回复“已交付”（≤10字），禁止在主线程重复输出任务正文。`;
 $('dotPrompt').textContent=DOT_PROMPT;
 
 function toast(msg){$('toast').textContent=msg;$('toast').hidden=false;clearTimeout(window._t);window._t=setTimeout(()=>$('toast').hidden=true,2600)}
@@ -158,13 +160,15 @@ async function refresh(){
     $('kEvent').textContent=!ev?'尚无记录':ev.error?(ev.kind+': '+ev.error):(ev.kind+' HTTP '+ev.status+' ('+ev.ms+'ms)');
 
     const stMap={ready:['待领取','warn'],running:['执行中','ok'],done:['已完成','ok'],cancelled:['已取消','']};
+    const modeMap={reuse:['复用子代理','ok'],fresh:['新建子代理',''],main:['主线程','']};
     const nowMs=Date.now();
-    renderTable($('tasksBox'),['时间','任务 ID','模型 / 强度','状态','等待领取','执行耗时','总耗时'],d.tasks.map(x=>{
+    renderTable($('tasksBox'),['时间','任务 ID','模型 / 强度','路由','状态','等待领取','执行耗时','总耗时'],d.tasks.map(x=>{
       const [lbl,cls]=stMap[x.status]||[x.status,''];
+      const [mLbl,mCls]=modeMap[x.mode]||['—',''];
       const claimWait=x.claimed_at?(x.claimed_at-x.created):(x.status==='ready'?(nowMs-x.created):null);
       const execDur=x.claimed_at?((x.done_at||(x.status==='running'?nowMs:x.updated))-x.claimed_at):null;
       const totalDur=x.done_at?(x.done_at-x.created):(x.status==='ready'||x.status==='running'?(nowMs-x.created):(x.updated-x.created));
-      return [fmt(x.created),x.id.slice(0,8),`${x.model||'auto'}${x.effort?' / '+x.effort:''}`,pill(lbl,cls),fmtDur(claimWait),fmtDur(execDur),fmtDur(totalDur)];
+      return [fmt(x.created),x.id.slice(0,8),`${x.model||'auto'}${x.effort?' / '+x.effort:''}`,x.mode?pill(mLbl,mCls):'—',pill(lbl,cls),fmtDur(claimWait),fmtDur(execDur),fmtDur(totalDur)];
     }),'暂无任务');
 
     renderTable($('callsBox'),['时间','方法 / 工具','协议','状态','耗时'],d.recentCalls.map(c=>[

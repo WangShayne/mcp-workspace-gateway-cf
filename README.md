@@ -5,7 +5,7 @@
 ## v2.0 极简重构亮点（对比原复杂版）
 
 - **1 个密钥打通全部**：只需在 Cloudflare 配 **1 个 `ACCESS_KEY` Secret**；同一密钥同时用于 ChatGPT OAuth 授权、Magpie 登录、`/status` 状态台与第三方反代 API，不再需要创建多 Dot 入口、手动启用、签发 `dbk_` 插件 Key 或设备注册。
-- **7 个干净 MCP 工具**（原版 27 个）：砍掉实验工具、旧目录补丁、强回执死锁门禁与破甲提示词；收到 `work.ready` 直接 `claim_task(taskId)` 跳过前置轮询，**按单零历史子代理路由指定模型与推理强度**（`auto` 主线程直答，指定具体型号时由主线程做 MCP 代理并原生拉起匹配 `model` / `reasoning_effort` 的单个零历史子代理执行）；`call_local_tool` 支持并发调用与内置 30 秒直接等待，绝大多数本地操作 **1 轮调用直接拿结果**。
+- **7 个干净 MCP 工具**（原版 27 个）：砍掉实验工具、旧目录补丁、强回执死锁门禁与破甲提示词；收到 `work.ready` 直接 `claim_task(taskId)` 跳过前置轮询，**支持同会话同配置复用单子代理与增量上下文透传**（`auto` 主线程直答；指定型号首轮/切配新建单个零历史子代理，后续轮次仅增量续发 `prompt` 并省略未变的历史、系统指令与工具目录，同时对 `localTools` 做无损 TypeScript 精简签名，大幅消除主线程重复抄写）；`call_local_tool` 支持并发调用与内置 30 秒直接等待。
 - **零反向 WebSocket**：本机插件通过纯 HTTPS 长轮询接入 Durable Object，无断连重连、无 55 秒心跳、无 2KB Attachment 限制，空闲自动休眠，**稳定运行在 Cloudflare 免费计划**。
 - **原生适配 Codex / DSH / OpenCode**：自动处理 `developer` 消息、`input_text`、`<environment_context>`、本地秒回后台标题请求，并支持跨模型对话上下文衔接与按 `(会话, 目录)` 严格隔离。
 
@@ -83,6 +83,9 @@ npm run prepare:secrets
 ```text
 src/
   worker.js       Cloudflare Worker + 单例 DO（OAuth 2.1 + 7 个 MCP 工具 + Webhook + HTTP 桥接）
+  context.js      同会话子代理增量复用判定 + 无损 TypeScript 精简工具签名
+  proxy.js        OpenAI 兼容 / OpenAI Responses / Claude 三协议反代与 SSE 流式转发
+  models.js       模型目录与推理强度解析
   protocol.js     Legacy & 2026-07-28 双协议 MCP 适配
   cf-sqlite.js    DO SQLite 轻量封装
   status.html     单页状态与诊断台 (/status)

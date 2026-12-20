@@ -7,11 +7,12 @@ import statusHtml from './status.html';
 import { wrapDurableSqlite } from './cf-sqlite.js';
 import { handleMcpRequest } from './protocol.js';
 import { handleProxyRequest, isProxyPath } from './proxy.js';
+import { buildClaimDelivery, compactToolsForDot } from './context.js';
 
 const VERSION = '2.0.0';
 const INDEFINITE = 253402300799000;
 const TASK_TTL_MS = 24 * 60 * 60 * 1000;
-const DONE_RETENTION_MS = 30 * 60 * 1000;
+const DONE_RETENTION_MS = 2 * 60 * 60 * 1000;
 const OFFICIAL_REDIRECT = 'https://chatgpt.com/connector_platform_oauth_redirect';
 const COOKIE_NAME = '__Host-dotbridge';
 const SCOPES = ['workspace:read', 'workspace:write'];
@@ -128,14 +129,15 @@ export class WorkspaceGatewayDO extends DurableObject {
       CREATE TABLE IF NOT EXISTS v2_oauth(id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS v2_subs(id TEXT PRIMARY KEY, dest TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS v2_outbox(id TEXT PRIMARY KEY, sub TEXT NOT NULL, task TEXT NOT NULL, created INTEGER NOT NULL, due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, UNIQUE(sub, task));
-      CREATE TABLE IF NOT EXISTS v2_tasks(id TEXT PRIMARY KEY, session_id TEXT, status TEXT NOT NULL, claimant TEXT, model TEXT, effort TEXT, payload TEXT NOT NULL, result TEXT, error TEXT, created INTEGER NOT NULL, claimed_at INTEGER, done_at INTEGER, updated INTEGER NOT NULL, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS v2_tasks(id TEXT PRIMARY KEY, session_id TEXT, status TEXT NOT NULL, claimant TEXT, model TEXT, effort TEXT, mode TEXT, payload TEXT NOT NULL, result TEXT, error TEXT, created INTEGER NOT NULL, claimed_at INTEGER, done_at INTEGER, updated INTEGER NOT NULL, expires INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS v2_tasks_status ON v2_tasks(status, created);
+      CREATE INDEX IF NOT EXISTS v2_tasks_session ON v2_tasks(session_id, created);
       CREATE TABLE IF NOT EXISTS v2_calls(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL, alias TEXT NOT NULL, actual_name TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL, UNIQUE(task_id, request_id));
       CREATE INDEX IF NOT EXISTS v2_calls_task ON v2_calls(task_id, created);
       CREATE TABLE IF NOT EXISTS v2_progress(seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, text TEXT NOT NULL, created INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS v2_progress_task ON v2_progress(task_id, seq);
     `);
-    for (const col of ['claimed_at INTEGER', 'done_at INTEGER']) {
+    for (const col of ['claimed_at INTEGER', 'done_at INTEGER', 'mode TEXT']) {
       try { this.db.exec(`ALTER TABLE v2_tasks ADD COLUMN ${col}`); } catch {}
     }
     this.taskWaiters = new Map();
@@ -434,7 +436,7 @@ export class WorkspaceGatewayDO extends DurableObject {
         out.result = res.data;
         if (res.catalogChanged) {
           out.catalogChanged = true;
-          out.localTools = taskPayload.tools ?? [];
+          out.localTools = compactToolsForDot(taskPayload.tools ?? []);
         }
       }
       return out;
@@ -455,29 +457,9 @@ export class WorkspaceGatewayDO extends DurableObject {
       return mcpResult({ ok: true, version: VERSION, subscriptions: subs, readyTasks: ready, runningTasks: running, lastEvent: self.getMeta('last_event') });
     });
 
-    const buildExecutionConfig = t => {
-      const model = t.model || 'auto';
-      const effort = t.effort || null;
-      const prev = t.session_id
-        ? db.prepare("SELECT model, effort FROM v2_tasks WHERE session_id=? AND id<>? AND status IN ('running','done') AND created<=? ORDER BY created DESC LIMIT 1").get(t.session_id, t.id, t.created)
-        : null;
-      const configChanged = !!prev && ((prev.model || 'auto') !== model || (prev.effort || null) !== effort);
-      const effortSpec = effort ? `reasoning_effort="${effort}"` : '默认推理强度';
-      const claimRule = model === 'auto'
-        ? '目标模型为 auto：由当前主线程直接处理并调用 complete_task 交付，无需创建子代理，无需额外调用 report_progress。'
-        : `【单子代理路由】目标：model="${model}"，${effortSpec}。${configChanged ? `（配置已从 ${prev.model || 'auto'}/${prev.effort || '默认'} 切换，严禁复用旧子代理，须新建零历史子代理并交接 history。）` : ''}
-1. 主线程仅作 MCP 代理（负责 claim_task、call_local_tool / get_local_tool_result 与 complete_task），不要用默认模型代答，也无需调用 report_progress 发送回执。
-2. 仅创建 1 个全新零历史子代理，原生指定 model="${model}"${effort ? `、reasoning_effort="${effort}"` : ''}，完整传入 prompt、history、clientInstructions、cwdHint 与 localTools；如需操作本机，子代理可一次给出一个或多个精确的 local_agent__* 工具名和参数，主线程通过 call_local_tool 并发执行后将真实结果回传。若账号不支持该模型/强度导致创建失败，请如实通过 complete_task 返回 "DOT_EXEC_BLOCKED|<原始错误>"，勿静默降级。
-3. 完成后主线程立即调用 complete_task(taskId, text) 原样交付子代理的最终回答。`;
-      return {
-        model,
-        reasoningEffort: effort,
-        configChanged,
-        ...(configChanged ? { previousModel: prev.model || 'auto', previousReasoningEffort: prev.effort || null } : {}),
-        strategy: model === 'auto' ? 'main_thread' : 'single_zero_history_subagent_with_mcp_proxy',
-        claimRule
-      };
-    };
+    const findPrevTask = t => t.session_id
+      ? db.prepare("SELECT id, status, claimant, model, effort, payload, result, created FROM v2_tasks WHERE session_id=? AND id<>? AND status IN ('running','done') AND created<=? ORDER BY created DESC LIMIT 1").get(t.session_id, t.id, t.created)
+      : null;
 
     // Tool 2: get_pending_tasks
     server.registerTool('get_pending_tasks', {
@@ -487,15 +469,16 @@ export class WorkspaceGatewayDO extends DurableObject {
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
       _meta: secMeta
     }, async () => {
-      const rows = db.prepare("SELECT id, session_id, model, effort, payload, created FROM v2_tasks WHERE status='ready' AND expires>? ORDER BY created ASC LIMIT 20").all(Date.now());
+      const rows = db.prepare("SELECT id, session_id, claimant, model, effort, payload, created FROM v2_tasks WHERE status='ready' AND expires>? ORDER BY created ASC LIMIT 20").all(Date.now());
       const tasks = rows.map(r => {
         const p = JSON.parse(r.payload);
+        const delivery = buildClaimDelivery({ task: r, payload: p, prevTask: findPrevTask(r), forceFullContext: true });
         return {
           taskId: r.id,
           sessionId: r.session_id,
           preferredModel: r.model || 'auto',
           reasoningEffort: r.effort || null,
-          executionConfig: buildExecutionConfig(r),
+          executionConfig: delivery.executionConfig,
           hasLocalTools: Array.isArray(p.tools) && p.tools.length > 0,
           localToolCount: Array.isArray(p.tools) ? p.tools.length : 0,
           createdAt: new Date(r.created).toISOString()
@@ -510,18 +493,23 @@ export class WorkspaceGatewayDO extends DurableObject {
     // Tool 3: claim_task
     server.registerTool('claim_task', {
       title: 'Claim Task',
-      description: 'Claim a pending task directly using taskId from work.ready and retrieve prompt, history, executionConfig, client instructions, and localTools.',
-      inputSchema: z.strictObject({ taskId: z.string().uuid() }),
+      description: 'Claim a pending task directly using taskId from work.ready and retrieve prompt, executionConfig, compact localTools, and minimal delta (or full) context. Re-calling claim_task(taskId) on an already-claimed task returns full context for fresh subagent fallback.',
+      inputSchema: z.strictObject({
+        taskId: z.string().uuid(),
+        fullContext: z.boolean().optional()
+      }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       _meta: secMeta
-    }, async ({ taskId }, extra) => {
+    }, async ({ taskId, fullContext }, extra) => {
       const tid = threadId(extra);
+      let wasAlreadyRunning = false;
       const t = db.transaction(() => {
         const row = getTask(taskId);
         if (!row) throw Error('任务不存在或已过期');
         if (row.status === 'done' || row.status === 'cancelled') throw Error(`任务已结束 (${row.status})`);
         if (row.status === 'running') {
           if (row.claimant && tid && row.claimant !== tid) throw Error('该任务已被另一线程领取');
+          wasAlreadyRunning = true;
           return row;
         }
         const now = Date.now();
@@ -532,26 +520,23 @@ export class WorkspaceGatewayDO extends DurableObject {
       self.wakeTask(taskId);
 
       const p = JSON.parse(t.payload);
-      const hasTools = Array.isArray(p.tools) && p.tools.length > 0;
-      const executionConfig = buildExecutionConfig(t);
-      const history = Array.isArray(p.history) ? p.history : [];
-      const cwdHint = p.executionContext?.cwdHint ?? null;
-      const clientInstructions = Array.isArray(p.executionContext?.clientInstructions) ? p.executionContext.clientInstructions : [];
-      const runtimeContext = Array.isArray(p.executionContext?.runtimeContext) ? p.executionContext.runtimeContext : [];
-      const { claimRule, ...execConfigCompact } = executionConfig;
+      const delivery = buildClaimDelivery({
+        task: t,
+        payload: p,
+        prevTask: findPrevTask(t),
+        forceFullContext: !!fullContext || wasAlreadyRunning
+      });
+      db.prepare('UPDATE v2_tasks SET mode=? WHERE id=?').run(delivery.mode, t.id);
+
       return mcpResult({
         taskId: t.id,
         ...(t.session_id ? { sessionId: t.session_id } : {}),
         preferredModel: t.model || 'auto',
         ...(t.effort ? { reasoningEffort: t.effort } : {}),
-        executionConfig: execConfigCompact,
+        executionConfig: delivery.executionConfig,
         prompt: p.prompt,
-        ...(history.length ? { history } : {}),
-        ...(cwdHint ? { cwdHint } : {}),
-        ...(clientInstructions.length ? { clientInstructions } : {}),
-        ...(runtimeContext.length ? { runtimeContext } : {}),
-        ...(hasTools ? { localTools: p.tools } : {}),
-        instruction: claimRule + (hasTools
+        ...delivery.contextFields,
+        instruction: delivery.claimRule + (delivery.hasTools
           ? '\n本地工具：由主线程调 call_local_tool（原样 local_agent__* 名称与参数，支持一次并行发起多个调用，勿用云端沙箱替代本机）；默认等待 30s 直接返回，未完再调 get_local_tool_result。最终用 complete_task(taskId, text) 交付。'
           : '\n纯对话：直接结合上下文回答后用 complete_task(taskId, text) 交付。')
       });
@@ -1107,7 +1092,7 @@ export class WorkspaceGatewayDO extends DurableObject {
         const now = Date.now();
         const oauthAccess = this.db.prepare("SELECT count(*) AS n FROM v2_oauth WHERE kind='access' AND expires>?").get(now).n;
         const subs = this.db.prepare('SELECT id, created, expires FROM v2_subs WHERE expires>?').all(now);
-        const tasks = this.db.prepare('SELECT id, session_id, status, model, effort, created, claimed_at, done_at, updated FROM v2_tasks WHERE expires>? ORDER BY created DESC LIMIT 30').all(now);
+        const tasks = this.db.prepare('SELECT id, session_id, status, model, effort, mode, created, claimed_at, done_at, updated FROM v2_tasks WHERE expires>? ORDER BY created DESC LIMIT 30').all(now);
         const storedProxy = this.getMeta('proxy_key');
         return jsonResp({
           version: VERSION,
